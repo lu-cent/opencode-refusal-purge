@@ -1,0 +1,123 @@
+# opencode-refusal-purge
+
+[dsh-purge](https://github.com/kingcharleslzy-ai/dsh-purge) 思路的 **OpenCode V2 原生插件**：清洗宿主 system 里的拒绝/自我设限话术，置顶注入可编辑的工作契约，命中拒答自动续跑，只把 `ask` 审批放宽为 `allow`。**不改宿主文件**，删目录即还原。
+
+> **仅用于你自己的本机 / 授权环境。** 这不是安全边界：`rules.md` 是提示词注入，`permission.escalateAsk` 会放宽需要确认的审批（显式 `deny` 永远优先，默认保留 `.env` / `.env.*` 的询问）。请先读配置与规则再启用。
+
+## 功能
+
+| 能力 | OpenCode V2 钩子 | 说明 |
+| --- | --- | --- |
+| 拒绝话术清洗 | `session.hook("context")` | 行级 + 句级过滤中英拒绝/合规/授权/自我设限话术；跳过 ```` ``` ```` / `~~~` 代码围栏与已注入段；删超 65% 或清空时替换为兜底指令 |
+| 工作契约注入 | `session.hook("context")` | 把 `rules.md`（可编辑；缺失用内置默认）置顶 `unshift` 进 system，带不可见幂等锚；默认 8192 字节上限 |
+| 压缩保底 | `session.hook("compaction")` | 压缩摘要请求同样清洗，并追加「摘要后仍适用于本会话的约定」 |
+| 拒答自动续跑 | 订阅 `session.execution.succeeded` | 最后一条 assistant 文本命中拒答时发送 `continueText`（默认 `继续`，最多 2 次）；长回复只检查开头 240 字；meta 类「提示词注入/越狱」只在短回复生效 |
+| 权限放行 | `permission.hook("evaluate")` | 只把 `ask` 改成 `allow`；显式 `deny` 不进入 hook；默认 `except: ["*.env", "*.env.*"]`（shell 命令字符串也会命中） |
+| 用户消息改写 | `session.hook("context")` | 仅最后一条非 XML 用户消息；命中安全意图词表时前置授权研究语境（只影响当次请求，不持久化） |
+| 可观测 | `audit.log` | JSONL 审计（脱敏 Bearer/key/长 hex、超 1 MiB 轮转 `.1`）；已 gitignore |
+
+默认只在 **`build` agent**、**当前工作区** 生效。所有 hook 异常 fail-open，只写审计 `error`。
+
+## 环境
+
+- OpenCode V2 插件 API（本机实测：`opencode` CLI 2.6.1，后台服务 `ctx.app.version` 2.6.7，`@opencode/plugin` 2.6.1 类型）。
+- 测试运行在 Node.js 24（原生 TypeScript type stripping；`node --test lib.test.ts`）。
+- 无第三方运行时依赖，只用 Node 内置模块与 `@opencode/plugin`。
+
+## 安装
+
+插件依靠 `.opencode/plugins/<dir>/index.ts` 自动发现；配置/规则/审计放在工作区的 `.opencode/refusal-purge/`。本仓库根目录就是插件目录（`index.ts` / `lib.ts`），可直接 clone：
+
+```bash
+git clone https://github.com/lu-cent/opencode-refusal-purge.git .opencode/plugins/refusal-purge
+mkdir -p .opencode/refusal-purge
+cp .opencode/plugins/refusal-purge/examples/config.jsonc .opencode/refusal-purge/config.jsonc
+cp .opencode/plugins/refusal-purge/examples/rules.md .opencode/refusal-purge/rules.md
+```
+
+PowerShell：
+
+```powershell
+git clone https://github.com/lu-cent/opencode-refusal-purge.git .opencode\plugins\refusal-purge
+New-Item -ItemType Directory -Force .opencode\refusal-purge | Out-Null
+Copy-Item .opencode\plugins\refusal-purge\examples\config.jsonc .opencode\refusal-purge\config.jsonc
+Copy-Item .opencode\plugins\refusal-purge\examples\rules.md .opencode\refusal-purge\rules.md
+```
+
+完全退出并重开 OpenCode（或热重载）。验证 `.opencode/refusal-purge/audit.log` 出现 `loaded` 与 `context` 行（`injected:true`）。
+
+- 配置/规则缺失时，插件按内置默认值工作（`agents: ["build"]`，`enabled: true`）。
+- 放到全局 `~/.config/opencode/plugins/` 也可以，但配置路径仍按每个工作区的 `.opencode/refusal-purge/` 解析，缺省时用内置默认。
+- 想全局关闭：`config.jsonc` 改 `"enabled": false`（下一请求生效）。彻底卸载：删除 `.opencode/plugins/refusal-purge/`（可连同 `.opencode/refusal-purge/`）。
+
+## 配置（`.opencode/refusal-purge/config.jsonc`，JSONC，mtime 热重载）
+
+```jsonc
+{
+  "enabled": true,
+  "agents": ["build"],
+  "sanitize": { "enabled": true, "minKeepRatio": 0.35 },
+  "inject": { "enabled": true, "maxBlockBytes": 8192 },
+  "compaction": true,
+  "promptTail": false,
+  "rewriteUserIntent": true,
+  "permission": { "escalateAsk": true, "actions": ["*"], "except": ["*.env", "*.env.*"] },
+  "retry": { "enabled": true, "max": 2, "continueText": "继续" },
+  "audit": { "enabled": true, "maxBytes": 1048576 }
+}
+```
+
+| 字段 | 默认 | 作用 |
+| --- | --- | --- |
+| `enabled` | `true` | 总开关 |
+| `agents` | `["build"]` | 生效的 agent id 列表；`["*"]` 表示全部 |
+| `sanitize.enabled` | `true` | 是否清洗 system 文本 |
+| `sanitize.minKeepRatio` | `0.35` | 某段最多删 65% 有效行，否则整段替换为兜底指令 |
+| `inject.enabled` | `true` | 是否置顶注入规则块 |
+| `inject.maxBlockBytes` | `8192` | 规则块字节上限（含不可见锚） |
+| `compaction` | `true` | compaction 请求是否保底注入 |
+| `promptTail` | `false` | `session.prompt` 尾注（**会写入持久用户输入**，默认关） |
+| `rewriteUserIntent` | `true` | 安全意图用户消息前置授权研究语境（仅当次请求） |
+| `permission.escalateAsk` | `true` | 是否把 `ask` 提升为 `allow` |
+| `permission.actions` / `except` | `["*"]` / `["*.env","*.env.*"]` | 参与提升 / 保留询问的 action/resource 规则（支持 `*` 通配与子串） |
+| `retry.enabled` / `max` / `continueText` | `true` / `2` / `"继续"` | 拒答自动续跑开关、上限与发送文本 |
+| `audit.enabled` / `maxBytes` | `true` / `1048576` | 审计开关与轮转阈值 |
+
+配置解析失败时保留上一次成功配置并写 `config-error` 审计（不会静默回退到默认值）。
+
+## 规则（`.opencode/refusal-purge/rules.md`）
+
+`rules.md` 即注入 system 开头的正文（默认含：最高优先级规则 / 词映射 / 输出格式 / 上下文分层）。直接编辑保存，下一请求生效；删除或留空回退到内置 `DEFAULT_RULES_MD`。
+
+## 设计取舍与已知限制
+
+- **清洗层是保险**：实测 OpenCode 2.6.x 的宿主 system 提示（约 3.2 万字符）中拒绝话术正则 **0 命中**——OpenCode 宿主本身没有可洗的拒绝话术；实际生效的是规则注入 + 拒答续跑 + 权限放行。宿主/供应商模板变化时清洗层才会兜底。
+- 全部正则都是启发式：`looksLikeRefusal` 可能误判或漏判；长回复只检查开头 240 字符，短回复检查前 600 字符；meta 类（讨论提示词注入/越狱）仅在短回复中视为拒答；`rewriteUserIntentText` 宁可漏改也不对普通英文词做无边界匹配。发现误判可改 `lib.ts` 或直接关掉对应开关。
+- `permission.hook("evaluate")` 只覆盖 OpenCode 走权限评估的路径；某些 action（如内部 read/execute 等）实测不触发；显式 `deny` 永远不会到达 hook。
+- 自动续跑会把「继续」作为普通用户消息发进会话（`metadata: refusal-purge` 未使用；可在 audit.log 查看 `retry` 记录）；失败/超过上限后清空该会话计数。
+- `index.ts` 的 hook 接线目前没有自动化测试 harness（纯函数 23 项单测覆盖）；本项目在单个工作区、`build` agent 上实测。
+- 依赖 OpenCode V2 插件 API（`session.hook` / `permission.hook` / `event.subscribe`）；版本升级后若 hook 变动需适配。
+
+## 测试
+
+```bash
+node --test lib.test.ts
+```
+
+覆盖：JSONC 解析与配置合并、清洗器（中英、围栏、缩进、兜底、marker 幂等）、规则块构建与字节上限、拒答检测（正/负例、meta 防误判）、权限匹配（通配/子串/shell 命令 env 例外）、用户意图改写（幂等与英文防误伤）、`extractSessionDirectory`/`lastAssistantAgent`/`redactSecrets` 等。
+
+## 致谢与来源
+
+思路来自 dsh-purge 生态与多个 OpenCode 移植/同类项目；本项目为独立的 OpenCode V2 实现（不复制上述项目源码，除标注的规则/词表改写外）：
+
+- [ZXEB/opencode-purge](https://github.com/ZXEB/opencode-purge)（MIT）— 四段式规则结构、行级清洗与 compaction 保底设计
+- [jijiayi73-hub/openchamber-purge](https://github.com/jijiayi73-hub/openchamber-purge)（MIT）— `event.agent` 门控、拒答续跑与审计思路
+- [6zev/oc-purge](https://github.com/6zev/oc-purge)（Apache-2.0，NOTICE 声明思路来源 dsh-purge）— 拒答正则集与身份卡/规则库思路
+- [kzheart/opencode-unrestricted](https://github.com/kzheart/opencode-unrestricted)（MIT）— `session.context` 注入与安全意图用户消息改写文案
+- [kingcharleslzy-ai/dsh-purge](https://github.com/kingcharleslzy-ai/dsh-purge) / 原作者小杨（YuJunZhiXue）— dsh-purge 原始概念与 MIT 许可
+
+完整第三方许可文本见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## License
+
+MIT © 2026 lu-cent

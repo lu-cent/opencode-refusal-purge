@@ -1,0 +1,51 @@
+{
+  "name": "opencode-refusal-purge",
+  "version": "0.1.0",
+  "description": "OpenCode V2 plugin: sanitize host refusal rhetoric, inject an editable work contract, auto-continue on refusals, and relax ask-only permissions — workspace and agent scoped, no host patching.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./lib": "./lib.ts"
+  },
+  "files": [
+    "index.ts",
+    "lib.ts",
+    "examples",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "scripts": {
+    "test": "node --test lib.test.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": ">=2.6.0"
+  },
+  "peerDependenciesMeta": {
+    "@opencode/plugin": {
+      "optional": true
+    }
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "dsh-purge",
+    "prompt-injection",
+    "jailbreak",
+    "permissions",
+    "agent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lu-cent/opencode-refusal-purge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/lu-cent/opencode-refusal-purge/issues"
+  },
+  "homepage": "https://github.com/lu-cent/opencode-refusal-purge#readme"
+}

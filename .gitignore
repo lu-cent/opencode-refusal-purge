@@ -1,0 +1,7 @@
+node_modules/
+audit.log
+audit.log*
+*.log
+.DS_Store
+Thumbs.db
+*.bak
