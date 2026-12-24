@@ -18,6 +18,5 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-          package-manager-cache: false
       - run: node --test lib.test.ts engine.test.ts
       - run: npm publish --registry=https://registry.npmjs.org --access public
