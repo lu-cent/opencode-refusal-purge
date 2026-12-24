@@ -43,9 +43,8 @@
 ### 方式 A：npm（推荐）
 
 ```powershell
-opencode plugin add opencode-refusal-purge@0.2.1
-# 或始终跟随 latest
 opencode plugin add opencode-refusal-purge
+# 或固定版本：opencode plugin add opencode-refusal-purge@0.3.0
 ```
 
 插件目录由 OpenCode 管理；不创建 `config.jsonc` / `rules.md` 时直接使用内置默认配置和规则。需要自定义时，在工作区创建 `.opencode/refusal-purge/config.jsonc` 与 `rules.md`（示例见本仓库 `examples/`，内容与下方配置/规则章节一致），保存后热重载生效。
