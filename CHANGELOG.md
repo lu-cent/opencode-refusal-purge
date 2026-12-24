@@ -6,15 +6,20 @@
   fake-context integration suite (`engine.test.ts`): context/compaction/prompt,
   permission `ask→allow` + `except`, auto-continue counters/dedupe/scope,
   config hot reload, last-known-good on parse errors, cleanup.
-- Auto-continue now admits a hidden synthetic message (`ctx.session.synthetic`,
-  falls back to `ctx.session.prompt` when unavailable), deduped per assistant
-  message id; counter resets after the retry cap.
+- Auto-continue admits a synthetic message (`ctx.session.synthetic`, falls back
+  to `ctx.session.prompt` when unavailable; `type=synthetic` bypasses the
+  prompt admission hook; whether it is displayed/retained is host-version
+  dependent), deduped per assistant message id; counter resets after the cap.
 - Config layers: defaults ← `~/.config/opencode/refusal-purge/config.jsonc` ←
   `<workspace>/.opencode/refusal-purge/config.jsonc`; rules fall back
   workspace → global → built-in. `agents` supports glob patterns (`review:*`).
 - Sanitizer: `sanitize.extraPatterns` / `sanitize.allowLines` config, Chinese
   sentence-level self-limit stripping inside mixed lines.
 - Added `scripts/dry-run.mjs` (redacted removed/changed lines, block size).
+- Docs accuracy pass: clarified `permission.evaluate` coverage (2.6.7 probe:
+  `read` did not invoke it; `grep`/`glob` expose only the pattern in
+  `resources`), managed-ask override, synthetic visibility/persistence caveat,
+  exact user-rewrite condition, and non-throwing hook error handling.
 - 35 unit + integration tests.
 
 ## 0.1.0 — 2026-12-24
@@ -33,5 +38,6 @@ Initial release.
 - Refusal auto-continue via `session.execution.succeeded` subscription (max 2,
   long replies only check the first 240 chars, meta-refusal guard).
 - JSONL audit log with secret masking and rotation; config/rules mtime hot reload;
-  last-known-good config on parse errors; fail-open hooks.
+  last-known-good config on parse errors; hook errors are caught and audited
+  without throwing (permission hook keeps the original effect).
 - 23 unit tests (`node --test lib.test.ts`).
