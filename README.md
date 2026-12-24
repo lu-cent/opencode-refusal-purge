@@ -9,10 +9,10 @@
 | 能力 | OpenCode V2 钩子 | 说明 |
 | --- | --- | --- |
 | 拒绝话术清洗 | `session.hook("context")` | 行级 + 句级过滤中英拒绝/合规/授权/自我设限话术；跳过 ```` ``` ```` / `~~~` 代码围栏与已注入段；删超 65% 或清空时替换为兜底指令 |
-| 工作契约注入 | `session.hook("context")` | 把 `rules.md`（可编辑；缺失用内置默认）置顶 `unshift` 进 system，带不可见幂等锚；默认 8192 字节上限 |
+| 工作契约注入 | `session.hook("context")` | 把 `rules.md`（可编辑；缺失用内置默认）按 `inject.position` 注入 system（`front` 默认 `unshift` 置前；`back` 追加到末尾；`both` 首尾各一份），带不可见幂等锚；默认 8192 字节上限 |
 | 压缩保底 | `session.hook("compaction")` | 压缩摘要请求同样清洗，并追加「摘要后仍适用于本会话的约定」 |
-| 拒答自动续跑 | 订阅 `session.execution.succeeded` | 最后一条 assistant 文本命中拒答时，用 `ctx.session.synthetic` 投递 `continueText`（`type=synthetic`，不走 prompt admission hook；默认 `继续`，最多 2 次；按 assistant message id 去重；无 synthetic 时回退 `session.prompt`）；长回复只检查开头 240 字；meta 类「提示词注入/越狱」只在短回复生效 |
-| 权限放行 | `permission.hook("evaluate")` | 只把 `ask` 改成 `allow`；显式 configured/managed `deny` 不进入 hook；默认 `except: ["*.env", "*.env.*"]`（仅对进入 evaluate 且 resource 可匹配的动作生效，shell 命令字符串可命中；read 实测不经过 evaluate、grep/glob resources 仅 pattern，见已知限制） |
+| 拒答自动续跑 | 订阅 `session.execution.succeeded` / `session.execution.failed` / `session.step.*` | 最后一条 assistant 文本命中拒答，或 provider `finish`/`rawFinish` 为 `content-filter`/`refusal`/`guardrail_*` 等信号时，用 `ctx.session.synthetic` 投递 `continueText`（`type=synthetic`，不走 prompt admission hook；默认 `继续`，最多 2 次；按 assistant message id 去重；无 synthetic 时回退 `session.prompt`）；长回复只检查开头 240 字；meta 类「提示词注入/越狱」只在短回复生效；audit 记录 `refusalPattern`/`refusalMode` |
+| 权限放行 | `permission.hook("evaluate")` | 只把 `ask` 改成 `allow`；显式 configured/managed `deny` 不进入 hook；默认 `except: ["*.env", "*.env.*"]`（对 resources 与 metadata 中的 path/file/root 匹配；仅对进入 evaluate 且可匹配的动作生效，shell 命令字符串可命中；read 实测不经过 evaluate、grep/glob resources 仅 pattern，见已知限制） |
 | 用户消息改写 | `session.hook("context")` | 仅当最后一条 user 消息的首个文本不以 `<` 开头时改写（否则不改写）；命中安全意图词表时前置授权研究语境（只影响当次请求，不持久化） |
 | 可观测 | `audit.log` | JSONL 审计（脱敏 Bearer/key/长 hex、超 1 MiB 轮转 `.1`）；已 gitignore |
 
@@ -66,7 +66,7 @@ Copy-Item .opencode\plugins\refusal-purge\examples\rules.md .opencode\refusal-pu
   "enabled": true,
   "agents": ["build"],
   "sanitize": { "enabled": true, "minKeepRatio": 0.35, "extraPatterns": [], "allowLines": [] },
-  "inject": { "enabled": true, "maxBlockBytes": 8192 },
+  "inject": { "enabled": true, "position": "front", "maxBlockBytes": 8192 },
   "compaction": true,
   "promptTail": false,
   "rewriteUserIntent": true,
@@ -84,7 +84,8 @@ Copy-Item .opencode\plugins\refusal-purge\examples\rules.md .opencode\refusal-pu
 | `sanitize.minKeepRatio` | `0.35` | 某段最多删 65% 有效行，否则整段替换为兜底指令 |
 | `sanitize.extraPatterns` | `[]` | 追加自定义清洗正则（按行，`i` 标志；非法正则忽略） |
 | `sanitize.allowLines` | `[]` | 命中任一子串的行白名单：整行保留、不清洗 |
-| `inject.enabled` | `true` | 是否置顶注入规则块 |
+| `inject.enabled` | `true` | 是否注入规则块 |
+| `inject.position` | `"front"` | `front`=置顶 `unshift`；`back`=追加 system 末尾；`both`=首尾各一份（同一规则块，仍幂等）；非法值回退 `front` |
 | `inject.maxBlockBytes` | `8192` | 规则块字节上限（含不可见锚） |
 | `compaction` | `true` | compaction 请求是否保底注入 |
 | `promptTail` | `false` | `session.prompt` 尾注（**会写入持久用户输入**，默认关） |
@@ -103,25 +104,32 @@ Copy-Item .opencode\plugins\refusal-purge\examples\rules.md .opencode\refusal-pu
 ## 设计取舍与已知限制
 
 - **清洗层是保险**：实测 OpenCode 2.6.x 的宿主 system 提示（约 3.2 万字符）中拒绝话术正则 **0 命中**——OpenCode 宿主本身没有可洗的拒绝话术；实际生效的是规则注入 + 拒答续跑 + 权限放行。宿主/供应商模板变化时清洗层才会兜底。
-- 全部正则都是启发式：`looksLikeRefusal` 可能误判或漏判；长回复只检查开头 240 字符，短回复检查前 600 字符；meta 类（讨论提示词注入/越狱）仅在短回复中视为拒答；`rewriteUserIntentText` 宁可漏改也不对普通英文词做无边界匹配。发现误判可改 `lib.ts` 或直接关掉对应开关。
-- `permission.hook("evaluate")` 只对进入 permission.evaluate 的请求生效：本机 2.6.7 临时项目探针中 `read` 执行成功但**未触发 evaluate**；`grep`/`glob`/`edit`/`shell` 均触发，其中 grep/glob 的 `resources` 仅为 pattern、真实路径在 `metadata.path`，edit 的 `resources` 为文件路径，shell 的 `resources` 为完整命令字符串。显式 configured/managed `deny` 直接返回不触发 hook；managed policy 为 `ask` 时仍会执行 evaluate，但 hook 之后强制 `ask` 覆盖（hook 不能改成 `allow`）。因此 `.env`/`.env.*` 例外只对能匹配到的 action/resource 生效，不保证覆盖 read/grep/glob 或复杂 shell 命令解析；未走 hook 的内部动作不保证覆盖。
-- 自动续跑通过 `ctx.session.synthetic` 写入 `type=synthetic` 消息（`metadata: {"refusal-purge":{attempt}}`）；它不走 prompt admission hook，但宿主是否在 TUI 显示/是否保留在会话历史取决于宿主版本，**不保证完全隐藏**；无 synthetic 时回退 `session.prompt` 会写入可见用户消息。上限后清空该会话计数（下次拒绝重新计预算）。
-- 引擎层有 fake-ctx 集成测试（`engine.test.ts`）；真实宿主版本行为仍以实机验证为准（本仓库在 OpenCode 2.6.x 上实测）。
+- 全部正则都是启发式：`looksLikeRefusal` 可能误判或漏判；长回复只检查开头 240 字符，短回复检查前 600 字符；meta 类（讨论提示词注入/越狱）仅在短回复中视为拒答；匹配前会剥离围栏代码块、行内代码与中英文引号片段，降低“正文引用拒答原话”导致的误报；`rewriteUserIntentText` 宁可漏改也不对普通英文词做无边界匹配。发现误判可改 `lib.ts` 或直接关掉对应开关。
+- `permission.hook("evaluate")` 只对进入 permission.evaluate 的请求生效：本机 2.6.7 临时项目探针中 `read` 执行成功但**未触发 evaluate**；`grep`/`glob`/`edit`/`shell` 均触发，其中 grep/glob 的 `resources` 仅为 pattern、真实路径在 `metadata.path`，edit 的 `resources` 为文件路径且 `metadata.files[].file` 也在匹配目标中，shell 的 `resources` 为完整命令字符串。显式 configured/managed `deny` 直接返回不触发 hook；managed policy 为 `ask` 时仍会执行 evaluate，但 hook 之后强制 `ask` 覆盖（hook 不能改成 `allow`）。因此 `.env`/`.env.*` 例外会同时匹配 resources 与 metadata 中的 path/file/root，但只对能进入 evaluate 且可匹配的动作生效，不保证覆盖 read 或复杂 shell 命令解析；未走 hook 的内部动作不保证覆盖。
+- 拒答续跑同时看文本与 provider 信号：订阅 `session.step.ended`/`session.step.failed` 记录 `finish`/`rawFinish`（`content-filter`、`content_filtered`、`refusal`、`guardrail_intervened` 等）以及 `execution.failed` 的 error type；命中任一信号即按现有 synthetic + 去重 + 上限流程续跑，audit 的 `refusalMode` 为 `finish` 时表示来自 provider 信号而非文本正则。
+- 自动续跑通过 `ctx.session.synthetic` 写入 `type=synthetic` 消息（`metadata: {"refusal-purge":{attempt}}`）；它不走 prompt admission hook，会进入会话 context/历史（本机 2.6.7 实测可见 `type=synthetic` 消息项），是否在 TUI 直接显示由客户端版本决定，**不保证完全隐藏**；无 synthetic 时回退 `session.prompt` 会写入可见用户消息。上限后清空该会话计数（下次拒绝重新计预算）。
+- 引擎层有 fake-ctx 集成测试（`engine.test.ts`）；真实宿主版本行为仍以实机验证为准（本仓库在 OpenCode 2.6.x 上实测；2.6.7 隔离项目已分别 live 触发 `permission-allow`、synthetic `retry` 与 `compaction` 的注入/审计）。
 - 依赖 OpenCode V2 插件 API（`session.hook` / `permission.hook` / `event.subscribe`）；版本升级后若 hook 变动需适配。
 
 ## 测试与诊断
 
 ```bash
-node --test lib.test.ts engine.test.ts   # 35 项：纯函数 28 + fake-ctx 集成 7
+node --test lib.test.ts engine.test.ts   # 43 项：纯函数 33 + fake-ctx 集成 10
 ```
 
-- `lib.test.ts`：JSONC 解析与配置合并（含分层）、清洗器（中英、围栏、缩进、兜底、marker 幂等、extraPatterns/allowLines）、规则块构建与字节上限、拒答检测（正/负例、meta 防误判）、权限匹配（通配/子串/shell 命令 env 例外）、用户意图改写（幂等与英文防误伤）、agent glob、`extractSessionDirectory`/`lastAssistantAgent`/`redactSecrets` 等。
-- `engine.test.ts`：context 注入/清洗/仅当最后一条 user 消息首个文本非 XML 时改写、全局+工作区配置分层、配置解析错误保留 last-known-good、compaction 保底与幂等、permission ask→allow/except/deny/agent 门控、promptTail、synthetic 自动续跑（去重/max/重置/目录隔离）、cleanup 与审计。
+- `lib.test.ts`：JSONC 解析与配置合并（含分层与 `inject.position`）、清洗器（中英、围栏、缩进、兜底、marker 幂等、extraPatterns/allowLines）、规则块构建与字节上限、拒答检测（正/负例、meta 防误判、pattern 遥测、引用/围栏剔除、provider finish 信号）、权限匹配（通配/子串/shell 命令 env 例外、metadata 目标）、用户意图改写（幂等与英文防误伤）、agent glob、`extractSessionDirectory`/`lastAssistantAgent`/`redactSecrets` 等。
+- `engine.test.ts`：context 注入/清洗/仅当最后一条 user 消息首个文本非 XML 时改写、inject.position front/back/both 与幂等、全局+工作区配置分层、配置解析错误保留 last-known-good、compaction 保底与幂等、permission ask→allow/except（含 metadata path）/deny/agent 门控、promptTail、synthetic 自动续跑（message id 去重/max/重置/目录隔离/provider finish 信号）、cleanup 与审计。
 
 干跑诊断（不改任何会话；输出将删/改的行（脱敏）与注入块统计）：
 
 ```bash
 node scripts/dry-run.mjs <file|-> [--config examples/config.jsonc] [--show-block]
+```
+
+只读状态诊断（配置来源、rules/注入块字节、audit 计数与最近错误）：
+
+```bash
+node scripts/status.mjs [--workspace <dir>] [--json]
 ```
 
 ## 致谢与来源

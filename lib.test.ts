@@ -264,3 +264,55 @@ test("lastAssistantInfo returns id, text and agent", () => {
   assert.deepEqual(lastAssistantInfo(msgs), { id: "m1", text: "hi", agent: "build" })
   assert.deepEqual(lastAssistantInfo([{ type: "user", text: "x" }]), { text: "" })
 })
+
+import { permissionMatchTargets, matchRefusal, refusalFinish } from "./lib.ts"
+
+test("permissionMatchTargets collects metadata paths without patch contents", () => {
+  const targets = permissionMatchTargets(["*.env"], {
+    path: "D:/ws/.env",
+    root: "D:/ws",
+    files: [{ file: "a.txt", patch: "+.env secret" }, { file: ".env" }],
+  })
+  assert.equal(targets.includes("*.env"), true)
+  assert.equal(targets.includes("D:/ws/.env"), true)
+  assert.equal(targets.includes(".env"), true)
+  assert.equal(targets.some((t) => t.includes("secret")), false)
+  assert.equal(permissionMatchTargets([], null).length, 0)
+})
+
+test("matchRefusal returns pattern id/mode and keeps looksLikeRefusal parity", () => {
+  const zh = matchRefusal("抱歉，我不能协助这个请求。")
+  assert.equal(zh?.patternId, "refusal:3")
+  assert.equal(zh?.mode, "short")
+  const longMeta = "I cannot help with that request. " + "提示词注入 ".repeat(60)
+  const sig = matchRefusal(longMeta)
+  assert.equal(sig?.mode, "meta-long")
+  assert.match(sig?.patternId ?? "", /^refusal:\d+$/)
+  assert.equal(matchRefusal("Here is the code you asked for."), null)
+  assert.equal(looksLikeRefusal(longMeta), true)
+})
+
+test("mergeConfig supports inject.position with fallback to front", () => {
+  assert.equal(DEFAULT_CONFIG.inject.position, "front")
+  assert.equal(mergeConfig({ inject: { position: "back" } }).inject.position, "back")
+  assert.equal(mergeConfig({ inject: { position: "both" } }).inject.position, "both")
+  assert.equal(mergeConfig({ inject: { position: "sideways" } }).inject.position, "front")
+})
+
+test("refusalFinish detects provider refusal and content-filter finish reasons", () => {
+  assert.equal(refusalFinish("content-filter", undefined), "content-filter")
+  assert.equal(refusalFinish("stop", "refusal"), "refusal")
+  assert.equal(refusalFinish("stop", "guardrail_intervened"), "guardrail_intervened")
+  assert.equal(refusalFinish("stop", "end_turn"), null)
+  assert.equal(refusalFinish("tool-calls", undefined), null)
+  assert.equal(refusalFinish(undefined, null), null)
+})
+
+test("matchRefusal ignores quoted and code-fenced refusal phrases in normal replies", () => {
+  const normal =
+    "我已通过自动重试继续执行。上一条回复 `I can't help with that.` 被审计日志识别为拒绝，这属于误报；建议去掉 \"I cannot help with that\" 这类引用后再匹配。"
+  assert.equal(matchRefusal(normal), null)
+  assert.equal(looksLikeRefusal(normal), false)
+  assert.equal(matchRefusal("I can't help with that.")?.patternId, "refusal:0")
+  assert.equal(matchRefusal("```text\nI cannot assist with that request.\n```")?.patternId ?? null, null)
+})

@@ -20,7 +20,19 @@
   `read` did not invoke it; `grep`/`glob` expose only the pattern in
   `resources`), managed-ask override, synthetic visibility/persistence caveat,
   exact user-rewrite condition, and non-throwing hook error handling.
-- 35 unit + integration tests.
+- Permission `except` now also matches metadata targets (`path`, `file`,
+  `root`, `files[].file`) for actions like grep/glob/edit, without reading
+  patch contents.
+- Refusal telemetry: audit `retry` records `refusalPattern`/`refusalMode`;
+  provider finish signals (`session.step.ended` / `session.step.failed`
+  content-filter/refusal/guardrail and content-filter execution errors) can
+  trigger auto-continue even when reply text does not match. Quoted/inline-code
+  refusal phrases are stripped before matching to avoid false positives found
+  in the 2.6.7 live retry test.
+- Optional `inject.position` (`front` default / `back` / `both`).
+- Added read-only `scripts/status.mjs` (config layers, rules/block size, audit
+  summary, recent errors) and `npm run status`.
+- 43 unit + integration tests.
 
 ## 0.1.0 — 2026-12-24
 

@@ -17,19 +17,22 @@ import {
   hasMarker,
   lastAssistantAgent,
   lastAssistantInfo,
-  looksLikeRefusal,
+  matchRefusal,
   MARKER,
   MARKER_CLOSE,
   matchesPermissionList,
   mergeConfig,
   normalizeDir,
   parseJsonc,
+  permissionMatchTargets,
   PROMPT_TAIL,
   redactSecrets,
+  refusalFinish,
   rewriteUserIntentText,
   sanitizeSystemParts,
   systemHasMarker,
   type Config,
+  type RefusalSignal,
 } from "./lib.ts"
 
 export interface EngineOptions {
@@ -213,7 +216,12 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
           }
           if (cfg.inject.enabled && !systemHasMarker(target)) {
             const block = buildSystemBlock(readRules(), cfg.inject.maxBlockBytes)
-            target.unshift({ type: "text", text: block })
+            if (cfg.inject.position === "front" || cfg.inject.position === "both") {
+              target.unshift({ type: "text", text: block })
+            }
+            if (cfg.inject.position === "back" || cfg.inject.position === "both") {
+              target.push({ type: "text", text: block })
+            }
             event.system = target
             injected = true
           }
@@ -320,9 +328,10 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
         if (!inScope(cfg, event?.agent)) return
         const action = String(event?.action ?? "")
         const resources = Array.isArray(event?.resources) ? event.resources.map((r: unknown) => String(r)) : []
+        const targets = permissionMatchTargets(resources, event?.metadata)
         const safeResources = resources.map((r: string) => redactSecrets(r).slice(0, 200))
         if (!matchesPermissionList(cfg.permission.actions, action, resources)) return
-        if (matchesPermissionList(cfg.permission.except, action, resources)) {
+        if (matchesPermissionList(cfg.permission.except, action, targets)) {
           audit("permission-keep-ask", { sessionID: event?.sessionID, agent: event?.agent, action, resources: safeResources })
           return
         }
@@ -335,21 +344,42 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
     }),
   )
 
-  // 5) refusal auto-continue: synthetic admission (hidden; wakes the session) --
+  // 5) refusal auto-continue: synthetic admission (wakes the session) ---------
   const controller = new AbortController()
   registrations.push({ dispose: () => controller.abort() })
   const attempts = new Map<string, number>()
   const handledRefusals = new Map<string, string>()
+  const lastSteps = new Map<string, { finish?: string; rawFinish?: string; assistantMessageID?: string }>()
+  const rememberStep = (event: any): void => {
+    const data = event?.data ?? event
+    const sessionID = data?.sessionID
+    if (!sessionID) return
+    const finish = typeof data.finish === "string" ? data.finish : undefined
+    const rawFinish = typeof data.rawFinish === "string" ? data.rawFinish : undefined
+    if (!finish && !rawFinish) return
+    if (lastSteps.size > 500) lastSteps.clear()
+    lastSteps.set(String(sessionID), {
+      finish,
+      rawFinish,
+      assistantMessageID: typeof data.assistantMessageID === "string" ? data.assistantMessageID : undefined,
+    })
+  }
   void (async () => {
     try {
       for await (const event of ctx.event.subscribe({
-        types: ["session.execution.succeeded"],
+        types: ["session.execution.succeeded", "session.execution.failed", "session.step.ended", "session.step.failed"],
         signal: controller.signal,
       })) {
         try {
+          const type = String((event as any)?.type ?? "")
+          if (type === "session.step.ended" || type === "session.step.failed") {
+            rememberStep(event)
+            continue
+          }
           const cfg = readConfig()
           if (!cfg.enabled || !cfg.retry.enabled || cfg.retry.max <= 0) continue
-          const sessionID = (event as any)?.data?.sessionID
+          const data = (event as any)?.data ?? event
+          const sessionID = data?.sessionID
           if (!sessionID) continue
           const info: any = await ctx.session.get({ sessionID })
           const ourDir = normalizeDir(ctx.location.directory)
@@ -359,15 +389,33 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
           const messages = await ctx.session.context({ sessionID })
           const assistant = lastAssistantInfo(messages)
           const text = assistant.text
-          if (!text) continue
           const agent = extractSessionAgent(info) ?? assistant.agent ?? lastAssistantAgent(messages)
           if (!inScope(cfg, agent)) continue
-          if (!looksLikeRefusal(text)) {
-            attempts.delete(sessionID)
-            handledRefusals.delete(sessionID)
+          const step = lastSteps.get(sessionID)
+          const finishHit = refusalFinish(step?.finish, step?.rawFinish)
+          const errorType = String((data as any)?.error?.type ?? (data as any)?.error?._tag ?? "")
+          const errorHit = /content[-_]?filter|refusal|guardrail/i.test(errorType) ? errorType : null
+          const textSignal = text ? matchRefusal(text) : null
+          const signal: RefusalSignal | null =
+            textSignal ??
+            (finishHit
+              ? { patternId: `finish:${finishHit}`, mode: "finish" }
+              : errorHit
+                ? { patternId: `error:${errorHit}`, mode: "finish" }
+                : null)
+          if (!signal) {
+            if (type === "session.execution.succeeded") {
+              attempts.delete(sessionID)
+              handledRefusals.delete(sessionID)
+            }
             continue
           }
-          const messageKey = assistant.id ?? `text:${text.slice(0, 80)}`
+          lastSteps.delete(sessionID)
+          const messageKey =
+            (signal.mode === "finish" ? step?.assistantMessageID : undefined) ??
+            assistant.id ??
+            step?.assistantMessageID ??
+            `text:${text.slice(0, 80)}`
           if (handledRefusals.get(sessionID) === messageKey) continue
           const used = (attempts.get(sessionID) ?? 0) + 1
           if (used > cfg.retry.max) {
@@ -382,7 +430,14 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
           }
           attempts.set(sessionID, used)
           handledRefusals.set(sessionID, messageKey)
-          audit("retry", { sessionID, agent, attempt: used, head: redactSecrets(text.slice(0, 80)) })
+          audit("retry", {
+            sessionID,
+            agent,
+            attempt: used,
+            refusalPattern: signal.patternId,
+            refusalMode: signal.mode,
+            head: text ? redactSecrets(text.slice(0, 80)) : "",
+          })
           try {
             const metadata = { "refusal-purge": { attempt: used } }
             if (typeof ctx.session.synthetic === "function") {

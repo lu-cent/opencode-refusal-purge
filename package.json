@@ -19,7 +19,8 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
-    "test": "node --test lib.test.ts engine.test.ts"
+    "test": "node --test lib.test.ts engine.test.ts",
+    "status": "node scripts/status.mjs"
   },
   "peerDependencies": {
     "@opencode/plugin": ">=2.6.0"

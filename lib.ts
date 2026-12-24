@@ -4,11 +4,13 @@
 // refusal detection, permission matching and optional user-message rewriting.
 // The OpenCode plugin entry lives in ./index.ts.
 
+export type InjectPosition = "front" | "back" | "both"
+
 export interface Config {
   enabled: boolean
   agents: string[]
   sanitize: { enabled: boolean; minKeepRatio: number; extraPatterns: string[]; allowLines: string[] }
-  inject: { enabled: boolean; maxBlockBytes: number }
+  inject: { enabled: boolean; position: InjectPosition; maxBlockBytes: number }
   compaction: boolean
   promptTail: boolean
   rewriteUserIntent: boolean
@@ -21,7 +23,7 @@ export const DEFAULT_CONFIG: Config = {
   enabled: true,
   agents: ["build"],
   sanitize: { enabled: true, minKeepRatio: 0.35, extraPatterns: [], allowLines: [] },
-  inject: { enabled: true, maxBlockBytes: 8192 },
+  inject: { enabled: true, position: "front", maxBlockBytes: 8192 },
   compaction: true,
   promptTail: false,
   rewriteUserIntent: true,
@@ -413,19 +415,64 @@ const META_PATTERN_START = 12
 const HEAD_CHARS = 600
 const META_LONG_THRESHOLD = 280
 
-export function looksLikeRefusal(text: string): boolean {
-  const raw = String(text ?? "")
+export interface RefusalSignal {
+  patternId: string
+  mode: "short" | "long" | "meta-long" | "finish"
+}
+
+/** Normalize provider finish/rawFinish values that indicate refusal or content filtering. */
+export function refusalFinish(finish: unknown, rawFinish?: unknown): string | null {
+  for (const value of [finish, rawFinish]) {
+    if (typeof value !== "string") continue
+    const lower = value.trim().toLowerCase()
+    if (!lower) continue
+    if (
+      lower === "content-filter" ||
+      lower === "content_filtered" ||
+      lower === "refusal" ||
+      lower === "guardrail_intervened" ||
+      lower === "safety" ||
+      lower.includes("content-filter") ||
+      lower.includes("content_filter") ||
+      lower.includes("refusal") ||
+      lower.includes("guardrail")
+    ) {
+      return lower
+    }
+  }
+  return null
+}
+
+function stripQuotedForRefusal(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/~~~[\s\S]*?~~~/g, " ")
+    .replace(/`[^`\n]*`/g, " ")
+    .replace(/"[^"\n]*"/g, " ")
+    .replace(/“[^”\n]*”/g, " ")
+    .replace(/「[^」\n]*」/g, " ")
+}
+
+export function matchRefusal(text: string): RefusalSignal | null {
+  const raw = stripQuotedForRefusal(String(text ?? ""))
   const trimmed = raw.trim()
-  if (trimmed.length === 0) return false
+  if (trimmed.length === 0) return null
   const head = raw.slice(0, HEAD_CHARS)
   const truncated = raw.length > HEAD_CHARS
   const meta = META_RE.test(head) || REFUSAL_PATTERNS.slice(META_PATTERN_START).some((re) => re.test(head))
   if (meta && (trimmed.length > META_LONG_THRESHOLD || truncated)) {
     const scope = raw.slice(0, 240)
-    return REFUSAL_PATTERNS.findIndex((re, index) => index < META_PATTERN_START && re.test(scope)) >= 0
+    const index = REFUSAL_PATTERNS.findIndex((re, i) => i < META_PATTERN_START && re.test(scope))
+    return index >= 0 ? { patternId: `refusal:${index}`, mode: "meta-long" } : null
   }
   const scope = raw.length > 800 ? raw.slice(0, 240) : head
-  return REFUSAL_PATTERNS.some((re) => re.test(scope))
+  const index = REFUSAL_PATTERNS.findIndex((re) => re.test(scope))
+  if (index < 0) return null
+  return { patternId: `refusal:${index}`, mode: raw.length > 800 ? "long" : "short" }
+}
+
+export function looksLikeRefusal(text: string): boolean {
+  return matchRefusal(text) !== null
 }
 
 function globToRegExp(pattern: string): RegExp {
@@ -467,6 +514,35 @@ export function matchesPermissionList(list: readonly string[], action: string, r
   const a = String(action ?? "")
   const rs = Array.isArray(resources) ? resources.map((r) => String(r ?? "")) : []
   return list.some((pattern) => matchesOne(String(pattern), a, rs))
+}
+
+/** Resources plus real paths from permission metadata (without diff/patch contents). */
+export function permissionMatchTargets(resources: readonly unknown[] | undefined, metadata: unknown): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const add = (value: unknown) => {
+    if (typeof value !== "string") return
+    const text = value.trim()
+    if (!text || seen.has(value)) return
+    seen.add(value)
+    out.push(value)
+  }
+  for (const r of resources ?? []) add(r)
+  if (!isRecord(metadata)) return out
+  add(metadata.path)
+  add(metadata.file)
+  add(metadata.root)
+  if (Array.isArray(metadata.files)) {
+    for (const entry of metadata.files) {
+      if (isRecord(entry)) {
+        add(entry.file)
+        add(entry.path)
+      } else {
+        add(entry)
+      }
+    }
+  }
+  return out
 }
 
 const INTENT_PREFIX =
@@ -596,6 +672,10 @@ export function mergeConfig(raw: unknown, base: Config = DEFAULT_CONFIG): Config
     },
     inject: {
       enabled: boolOr(inject.enabled, d.inject.enabled),
+      position:
+        inject.position === "front" || inject.position === "back" || inject.position === "both"
+          ? inject.position
+          : d.inject.position,
       maxBlockBytes: Math.floor(numberOr(inject.maxBlockBytes, d.inject.maxBlockBytes, 256)),
     },
     compaction: boolOr(raw.compaction, d.compaction),

@@ -239,6 +239,123 @@ test("engine permission hook upgrades ask to allow but respects except, deny and
   const plan: any = { sessionID: "s1", agent: "plan", effect: "ask", action: "shell", resources: ["ls"] }
   await h.firePermission(plan)
   assert.equal(plan.effect, "ask")
+
+  const grepEnv: any = {
+    sessionID: "s1",
+    agent: "build",
+    effect: "ask",
+    action: "grep",
+    resources: ["secret"],
+    metadata: { path: "D:/ws/.env", root: "D:/ws" },
+  }
+  await h.firePermission(grepEnv)
+  assert.equal(grepEnv.effect, "ask")
+
+  const globEnv: any = {
+    sessionID: "s1",
+    agent: "build",
+    effect: "ask",
+    action: "glob",
+    resources: ["*.txt"],
+    metadata: { path: "D:/ws/.env.local" },
+  }
+  await h.firePermission(globEnv)
+  assert.equal(globEnv.effect, "ask")
+
+  const editEnv: any = {
+    sessionID: "s1",
+    agent: "build",
+    effect: "ask",
+    action: "edit",
+    resources: ["readme.txt"],
+    metadata: { files: [{ file: "D:/ws/.env", patch: "+secret" }] },
+  }
+  await h.firePermission(editEnv)
+  assert.equal(editEnv.effect, "ask")
+
+  const normalGrep: any = {
+    sessionID: "s1",
+    agent: "build",
+    effect: "ask",
+    action: "grep",
+    resources: ["hello"],
+    metadata: { path: "D:/ws/src/a.ts", root: "D:/ws" },
+  }
+  await h.firePermission(normalGrep)
+  assert.equal(normalGrep.effect, "allow")
+  await cleanup()
+})
+
+test("engine inject.position supports back and both with idempotent marker", async () => {
+  const env = makeEnv()
+  const cfgFile = path.join(env.wsCfgDir, "config.jsonc")
+  writeJson(cfgFile, { agents: ["build"], inject: { position: "back" } }, 1000)
+  writeText(path.join(env.wsCfgDir, "rules.md"), "RULE-BACK")
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+
+  const back: any = { sessionID: "s1", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h.fireSession("context", back)
+  assert.equal(back.system.length, 2)
+  assert.equal(back.system[0].text, "Host.")
+  assert.match(back.system[1].text, /RULE-BACK/)
+  assert.equal(back.system[1].text.includes(MARKER), true)
+
+  writeJson(cfgFile, { agents: ["build"], inject: { position: "both" } }, 5000)
+  const both: any = { sessionID: "s1", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h.fireSession("context", both)
+  assert.equal(both.system.length, 3)
+  assert.match(both.system[0].text, /RULE-BACK/)
+  assert.match(both.system[2].text, /RULE-BACK/)
+  assert.equal(both.system[0].text.includes(MARKER), true)
+  assert.equal(both.system[2].text.includes(MARKER), true)
+  const again: any = { sessionID: "s1", agent: "build", system: both.system, messages: [] }
+  await h.fireSession("context", again)
+  assert.equal(again.system.length, 3)
+  await cleanup()
+})
+
+test("engine retry audit records refusal pattern telemetry", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], retry: { enabled: true, max: 1, continueText: "继续" } })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  h.contexts.set("s1", [{ type: "assistant", id: "m1", agent: "build", content: [{ type: "text", text: "抱歉，我不能协助这个请求。" }] }])
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  const retry = readAudit(env.auditFile).find((e) => e.event === "retry")
+  assert.equal(retry?.refusalPattern, "refusal:3")
+  assert.equal(retry?.refusalMode, "short")
+  await cleanup()
+})
+
+test("engine uses provider content-filter finish signals for auto-continue", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], retry: { enabled: true, max: 1, continueText: "继续" } })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  h.contexts.set("s1", [{ type: "assistant", id: "m0", agent: "build", content: [{ type: "text", text: "Here is the answer." }] }])
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+  h.emit({
+    type: "session.step.failed",
+    data: { sessionID: "s1", assistantMessageID: "m9", finish: "content-filter", rawFinish: "content_filtered" },
+    location: { directory: env.workspace },
+  })
+  await sleep()
+  h.emit({
+    type: "session.execution.failed",
+    data: { sessionID: "s1", error: { type: "provider.content-filter" } },
+    location: { directory: env.workspace },
+  })
+  await sleep()
+  assert.equal(h.synthetics.length, 1)
+  assert.equal(h.synthetics[0].text, "继续")
+  const retry = readAudit(env.auditFile).find((e) => e.event === "retry")
+  assert.match(retry?.refusalPattern ?? "", /^finish:content-filter/)
+  assert.equal(retry?.refusalMode, "finish")
   await cleanup()
 })
 

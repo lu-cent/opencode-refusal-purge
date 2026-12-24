@@ -18,6 +18,8 @@
   "inject": {
     // 置顶注入 rules.md 工作契约（不可见幂等锚防重复）
     "enabled": true,
+    // front=unshift 置前（默认）；back=追加到 system 末尾；both=首尾各一份
+    "position": "front",
     "maxBlockBytes": 8192
   },
   "compaction": true,
