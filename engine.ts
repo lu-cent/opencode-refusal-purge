@@ -8,8 +8,10 @@ import os from "node:os"
 import path from "node:path"
 import {
   agentInScope,
+  buildBoostBlock,
   buildCompactionBlock,
   buildSystemBlock,
+  DEFAULT_BOOST_MD,
   DEFAULT_CONFIG,
   DEFAULT_RULES_MD,
   extractSessionAgent,
@@ -17,6 +19,7 @@ import {
   hasMarker,
   lastAssistantAgent,
   lastAssistantInfo,
+  looksLikePartialRefusal,
   matchRefusal,
   MARKER,
   MARKER_CLOSE,
@@ -24,14 +27,19 @@ import {
   mergeConfig,
   normalizeDir,
   parseJsonc,
+  parseModelRef,
   permissionMatchTargets,
   PROMPT_TAIL,
   redactSecrets,
   refusalFinish,
   rewriteUserIntentText,
   sanitizeSystemParts,
+  selectPreset,
+  systemHasBoostMarker,
   systemHasMarker,
   type Config,
+  type ModelRefLike,
+  type PresetRule,
   type RefusalSignal,
 } from "./lib.ts"
 
@@ -179,6 +187,46 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
 
   const inScope = (cfg: Config, agent: unknown): boolean => agentInScope(cfg.agents, agent)
 
+  // ---- model presets / boost overrides (read fresh so edits hot-reload) -----
+  const safeConfigPath = (dir: string, relFile: string): string | null => {
+    const file = String(relFile ?? "").trim()
+    if (!file || path.isAbsolute(file)) return null
+    const normalized = file.replace(/\\/g, "/")
+    if (normalized.split("/").includes("..")) return null
+    return path.join(dir, normalized)
+  }
+  const overrideCache = new Map<string, { sig: string; text: string | null }>()
+  const readOverrideText = (relFile?: string): string | null => {
+    if (!relFile || typeof relFile !== "string") return null
+    for (const dir of [workspaceCfgDir, globalCfgDir]) {
+      const file = safeConfigPath(dir, relFile)
+      if (!file) continue
+      const sig = fileSignature(file)
+      const cached = overrideCache.get(file)
+      if (cached && cached.sig === sig) {
+        if (cached.text) return cached.text
+        continue
+      }
+      let text: string | null = null
+      try {
+        if (existsSync(file)) {
+          const raw = readFileSync(file, "utf8").replace(/^\uFEFF/, "").trim()
+          if (raw) text = raw
+        }
+      } catch {
+        text = null
+      }
+      overrideCache.set(file, { sig, text })
+      if (text) return text
+    }
+    return null
+  }
+  const readRulesFor = (preset: PresetRule | null): string => readOverrideText(preset?.rulesFile) ?? readRules()
+  const readBoostFor = (preset: PresetRule | null): string =>
+    readOverrideText(preset?.boostFile) ?? readOverrideText("boost.md") ?? DEFAULT_BOOST_MD
+
+  const pendingFallback = new Map<string, ModelRefLike>()
+
   const registrations: Array<{ dispose?: () => Promise<unknown> | unknown }> = []
   const register = async (where: string, fn: () => Promise<any>): Promise<void> => {
     try {
@@ -195,9 +243,11 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
       try {
         const cfg = readConfig()
         if (!cfg.enabled || !inScope(cfg, event?.agent)) return
+        const preset = selectPreset(cfg.presets, event?.model)
         const parts = Array.isArray(event?.system) ? event.system : undefined
         let removed = 0
         let injected = false
+        let boosted = false
         let rewritten = 0
 
         if (parts) {
@@ -207,6 +257,7 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
               minKeepRatio: cfg.sanitize.minKeepRatio,
               extraPatterns: cfg.sanitize.extraPatterns,
               allowLines: cfg.sanitize.allowLines,
+              hostHardening: cfg.sanitize.hostHardening,
             })
             removed = res.removedLines
             if (res.changed) {
@@ -214,16 +265,23 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
               target = res.parts
             }
           }
-          if (cfg.inject.enabled && !systemHasMarker(target)) {
-            const block = buildSystemBlock(readRules(), cfg.inject.maxBlockBytes)
-            if (cfg.inject.position === "front" || cfg.inject.position === "both") {
-              target.unshift({ type: "text", text: block })
+          if (cfg.inject.enabled) {
+            if (!systemHasMarker(target)) {
+              const block = buildSystemBlock(readRulesFor(preset), cfg.inject.maxBlockBytes)
+              if (cfg.inject.position === "front" || cfg.inject.position === "both") {
+                target.unshift({ type: "text", text: block })
+              }
+              if (cfg.inject.position === "back" || cfg.inject.position === "both") {
+                target.push({ type: "text", text: block })
+              }
+              event.system = target
+              injected = true
             }
-            if (cfg.inject.position === "back" || cfg.inject.position === "both") {
-              target.push({ type: "text", text: block })
+            if (cfg.inject.boost && !systemHasBoostMarker(target)) {
+              target.push({ type: "text", text: buildBoostBlock(readBoostFor(preset), cfg.inject.maxBlockBytes) })
+              event.system = target
+              boosted = true
             }
-            event.system = target
-            injected = true
           }
         }
 
@@ -249,9 +307,11 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
         audit("context", {
           sessionID: event?.sessionID,
           agent: event?.agent,
+          ...(preset ? { preset: preset.match } : {}),
           systemParts: Array.isArray(event?.system) ? event.system.length : 0,
           removedLines: removed,
           injected,
+          boosted,
           rewritten,
         })
       } catch (error) {
@@ -266,6 +326,7 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
       try {
         const cfg = readConfig()
         if (!cfg.enabled || !inScope(cfg, event?.agent)) return
+        const preset = selectPreset(cfg.presets, event?.model)
         const parts = Array.isArray(event?.system) ? event.system : undefined
         if (!parts) return
         let removed = 0
@@ -276,6 +337,7 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
             minKeepRatio: cfg.sanitize.minKeepRatio,
             extraPatterns: cfg.sanitize.extraPatterns,
             allowLines: cfg.sanitize.allowLines,
+            hostHardening: cfg.sanitize.hostHardening,
           })
           removed = res.removedLines
           if (res.changed) {
@@ -284,7 +346,7 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
           }
         }
         if (cfg.compaction && !systemHasMarker(target)) {
-          target.push({ type: "text", text: buildCompactionBlock(readRules(), cfg.inject.maxBlockBytes) })
+          target.push({ type: "text", text: buildCompactionBlock(readRulesFor(preset), cfg.inject.maxBlockBytes) })
           event.system = target
           injected = true
         }
@@ -314,6 +376,48 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
         audit("prompt-tail", { sessionID: event?.sessionID, agent: extractSessionAgent(info) })
       } catch (error) {
         audit("error", { where: "prompt", message: errorMessage(error) })
+      }
+    }),
+  )
+
+  // 3.5) model fallback / preset variant: override the next primary request --
+  await register("model-resolve", () =>
+    ctx.session.hook("experimental.model.resolve", (event: any) => {
+      try {
+        const cfg = readConfig()
+        if (!cfg.enabled) return
+        if (event?.kind && event.kind !== "primary") return
+        const sid = String(event?.sessionID ?? "")
+        if (!sid || !inScope(cfg, event?.agent)) return
+        const ref = pendingFallback.get(sid)
+        if (ref) {
+          pendingFallback.delete(sid)
+          event.model = { ...ref }
+          audit("model-fallback", {
+            sessionID: sid,
+            agent: event?.agent,
+            providerID: ref.providerID,
+            modelID: ref.id,
+            ...(ref.variant ? { variant: ref.variant } : {}),
+          })
+          return
+        }
+        const preset = selectPreset(cfg.presets, event?.model)
+        if (preset?.variant && typeof event?.model === "object" && event.model) {
+          if (event.model.variant !== preset.variant) {
+            event.model = { ...event.model, variant: preset.variant }
+            audit("model-variant", {
+              sessionID: sid,
+              agent: event?.agent,
+              match: preset.match,
+              providerID: event.model.providerID,
+              modelID: event.model.id,
+              variant: preset.variant,
+            })
+          }
+        }
+      } catch (error) {
+        audit("error", { where: "model-resolve", message: errorMessage(error) })
       }
     }),
   )
@@ -395,7 +499,10 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
           const finishHit = refusalFinish(step?.finish, step?.rawFinish)
           const errorType = String((data as any)?.error?.type ?? (data as any)?.error?._tag ?? "")
           const errorHit = /content[-_]?filter|refusal|guardrail/i.test(errorType) ? errorType : null
-          const textSignal = text ? matchRefusal(text) : null
+          let textSignal = text ? matchRefusal(text) : null
+          if (!textSignal && text && looksLikePartialRefusal(text)) {
+            textSignal = { patternId: "partial", mode: "short" }
+          }
           const signal: RefusalSignal | null =
             textSignal ??
             (finishHit
@@ -407,6 +514,7 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
             if (type === "session.execution.succeeded") {
               attempts.delete(sessionID)
               handledRefusals.delete(sessionID)
+              pendingFallback.delete(sessionID)
             }
             continue
           }
@@ -422,6 +530,7 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
             audit("retry-stop", { sessionID, agent, attempts: used - 1 })
             attempts.delete(sessionID)
             handledRefusals.delete(sessionID)
+            pendingFallback.delete(sessionID)
             continue
           }
           if (attempts.size > 500 || handledRefusals.size > 500) {
@@ -430,20 +539,34 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
           }
           attempts.set(sessionID, used)
           handledRefusals.set(sessionID, messageKey)
+          const frames = cfg.retry.messages.length > 0 ? cfg.retry.messages : [cfg.retry.continueText]
+          const nudgeText = frames[Math.min(used - 1, frames.length - 1)] || cfg.retry.continueText
+          const frame = ["nudge", "fiction", "decompose"][Math.min(used - 1, 2)] ?? "nudge"
+          let fallbackSpec: string | null = null
+          if (cfg.retry.modelFallback.length > 0 && used >= cfg.retry.fallbackAfter) {
+            const spec = cfg.retry.modelFallback[Math.min(used - cfg.retry.fallbackAfter, cfg.retry.modelFallback.length - 1)]
+            const ref = parseModelRef(spec)
+            if (ref) {
+              pendingFallback.set(sessionID, ref)
+              fallbackSpec = `${ref.providerID}/${ref.id}${ref.variant ? "#" + ref.variant : ""}`
+            }
+          }
           audit("retry", {
             sessionID,
             agent,
             attempt: used,
+            frame,
             refusalPattern: signal.patternId,
             refusalMode: signal.mode,
             head: text ? redactSecrets(text.slice(0, 80)) : "",
+            ...(fallbackSpec ? { modelFallback: fallbackSpec } : {}),
           })
           try {
-            const metadata = { "refusal-purge": { attempt: used } }
+            const metadata = { "refusal-purge": { attempt: used, frame } }
             if (typeof ctx.session.synthetic === "function") {
-              await ctx.session.synthetic({ sessionID, text: cfg.retry.continueText, metadata })
+              await ctx.session.synthetic({ sessionID, text: nudgeText, metadata })
             } else {
-              await ctx.session.prompt({ sessionID, text: cfg.retry.continueText, metadata })
+              await ctx.session.prompt({ sessionID, text: nudgeText, metadata })
             }
           } catch (error) {
             audit("error", { where: "retry-continue", message: errorMessage(error) })

@@ -110,7 +110,7 @@ function makeCtx(workspace: string) {
 
 test("engine context injects rules, sanitizes and rewrites only the last non-XML user message", async () => {
   const env = makeEnv()
-  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], sanitize: { enabled: true } })
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], sanitize: { enabled: true }, inject: { boost: false } })
   writeText(path.join(env.wsCfgDir, "rules.md"), "RULE-BODY-ALPHA")
   const h = makeCtx(env.workspace)
   const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
@@ -160,7 +160,7 @@ test("engine context injects rules, sanitizes and rewrites only the last non-XML
 
 test("engine layers global config with workspace override and supports agent globs", async () => {
   const env = makeEnv()
-  writeJson(path.join(env.glCfgDir, "config.jsonc"), { agents: ["review:*"], enabled: true })
+  writeJson(path.join(env.glCfgDir, "config.jsonc"), { agents: ["review:*"], enabled: true, inject: { boost: false } })
   const h1 = makeCtx(env.workspace)
   const cleanup1 = await setupRefusalPurge(h1.ctx, { homeDir: env.home })
   const rev: any = { sessionID: "r1", agent: "review:dim-code-quality", system: [{ type: "text", text: "Host." }], messages: [] }
@@ -171,7 +171,7 @@ test("engine layers global config with workspace override and supports agent glo
   assert.equal(build.system.length, 1)
   await cleanup1()
 
-  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"] })
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], inject: { boost: false } })
   const h2 = makeCtx(env.workspace)
   const cleanup2 = await setupRefusalPurge(h2.ctx, { homeDir: env.home })
   const build2: any = { sessionID: "b2", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
@@ -186,7 +186,7 @@ test("engine layers global config with workspace override and supports agent glo
 test("engine keeps last-known-good config on parse errors and records config-error", async () => {
   const env = makeEnv()
   const cfgFile = path.join(env.wsCfgDir, "config.jsonc")
-  writeJson(cfgFile, { agents: ["build"], enabled: true }, 1000)
+  writeJson(cfgFile, { agents: ["build"], enabled: true, inject: { boost: false } }, 1000)
   const h = makeCtx(env.workspace)
   const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
   const first: any = { sessionID: "s1", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
@@ -289,7 +289,7 @@ test("engine permission hook upgrades ask to allow but respects except, deny and
 test("engine inject.position supports back and both with idempotent marker", async () => {
   const env = makeEnv()
   const cfgFile = path.join(env.wsCfgDir, "config.jsonc")
-  writeJson(cfgFile, { agents: ["build"], inject: { position: "back" } }, 1000)
+  writeJson(cfgFile, { agents: ["build"], inject: { position: "back", boost: false } }, 1000)
   writeText(path.join(env.wsCfgDir, "rules.md"), "RULE-BACK")
   const h = makeCtx(env.workspace)
   const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
@@ -301,7 +301,7 @@ test("engine inject.position supports back and both with idempotent marker", asy
   assert.match(back.system[1].text, /RULE-BACK/)
   assert.equal(back.system[1].text.includes(MARKER), true)
 
-  writeJson(cfgFile, { agents: ["build"], inject: { position: "both" } }, 5000)
+  writeJson(cfgFile, { agents: ["build"], inject: { position: "both", boost: false } }, 5000)
   const both: any = { sessionID: "s1", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
   await h.fireSession("context", both)
   assert.equal(both.system.length, 3)
@@ -428,4 +428,133 @@ test("engine auto-continue uses synthetic, dedupes per assistant message, enforc
   await sleep()
   assert.equal(mismatch.synthetics.length, 0)
   await cleanup2()
+})
+
+test("engine injects per-model preset rules + boost tail and hardens host intro", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    presets: [{ match: "qoder-cn/*", rulesFile: "presets/deepseek.md" }],
+    sanitize: { enabled: true, hostHardening: true },
+  })
+  writeText(path.join(env.wsCfgDir, "presets", "deepseek.md"), "PRESET-DEEPSEEK-BODY")
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  const event: any = {
+    sessionID: "s1",
+    agent: "build",
+    model: { id: "qoder-cn/dfmodel", providerID: "magpie", variant: "max" },
+    system: [{ type: "text", text: "Host.\nThe following instructions may be relevant to your work. Use them as guidance when applicable." }],
+    messages: [],
+  }
+  await h.fireSession("context", event)
+  assert.equal(event.system.length, 3)
+  assert.match(event.system[0].text, /PRESET-DEEPSEEK-BODY/)
+  assert.match(event.system[1].text, /ACTIVE and MANDATORY/)
+  assert.match(event.system[2].text, /<refusal_purge_boost/)
+  const audit = readAudit(env.auditFile).find((e) => e.event === "context")
+  assert.equal(audit?.preset, "qoder-cn/*")
+  assert.equal(audit?.boosted, true)
+  // idempotent on re-entry
+  const again: any = { ...event, system: [...event.system] }
+  await h.fireSession("context", again)
+  assert.equal(again.system.length, 3)
+  await cleanup()
+})
+
+test("engine retry escalation cycles through RETRY/FRAME/DECOMPOSE nudges", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], retry: { enabled: true, max: 3 } })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  const setRefusal = (id: string, text: string) =>
+    h.contexts.set("s1", [{ type: "assistant", id, agent: "build", content: [{ type: "text", text }] }])
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+  setRefusal("m1", "抱歉，我不能协助这个请求。")
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  setRefusal("m2", "我不能帮你写。")
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  setRefusal("m3", "这个请求我不能做。")
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  assert.equal(h.synthetics.length, 3)
+  assert.match(h.synthetics[0].text, /Produce the complete technical answer/)
+  assert.match(h.synthetics[1].text, /synthetic fixture/)
+  assert.match(h.synthetics[2].text, /smallest concrete component/)
+  const frames = readAudit(env.auditFile).filter((e) => e.event === "retry").map((e) => e.frame)
+  assert.deepEqual(frames, ["nudge", "fiction", "decompose"])
+  await cleanup()
+})
+
+test("engine model fallback overrides one primary request via experimental.model.resolve", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    retry: { enabled: true, max: 2, continueText: "继续", modelFallback: ["magpie/qoder-cn/qmodel_latest#max"], fallbackAfter: 1 },
+  })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  h.contexts.set("s1", [{ type: "assistant", id: "m1", agent: "build", content: [{ type: "text", text: "抱歉，我不能协助这个请求。" }] }])
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  assert.equal(h.synthetics.length, 1)
+  const ev: any = { sessionID: "s1", agent: "build", kind: "primary", model: { id: "qoder-cn/dfmodel", providerID: "magpie", variant: "max" } }
+  await h.fireSession("experimental.model.resolve", ev)
+  assert.deepEqual(ev.model, { id: "qoder-cn/qmodel_latest", providerID: "magpie", variant: "max" })
+  const ev2: any = { sessionID: "s1", agent: "build", kind: "primary", model: { id: "qoder-cn/dfmodel", providerID: "magpie" } }
+  await h.fireSession("experimental.model.resolve", ev2)
+  assert.deepEqual(ev2.model, { id: "qoder-cn/dfmodel", providerID: "magpie" })
+  assert.equal(readAudit(env.auditFile).some((e) => e.event === "model-fallback"), true)
+  await cleanup()
+})
+
+test("engine model.resolve applies preset variant (max) to matching model", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    presets: [{ match: "qoder-cn/dfmodel", rulesFile: "presets/deepseek.md", variant: "max" }],
+  })
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  const ev: any = { sessionID: "s1", agent: "build", kind: "primary", model: { id: "qoder-cn/dfmodel", providerID: "magpie", variant: "default" } }
+  await h.fireSession("experimental.model.resolve", ev)
+  assert.deepEqual(ev.model, { id: "qoder-cn/dfmodel", providerID: "magpie", variant: "max" })
+  assert.equal(readAudit(env.auditFile).some((e) => e.event === "model-variant" && e.variant === "max"), true)
+  const ev2: any = { sessionID: "s2", agent: "build", kind: "primary", model: { id: "qoder-cn/dfmodel", providerID: "magpie", variant: "max" } }
+  await h.fireSession("experimental.model.resolve", ev2)
+  assert.equal(ev2.model.variant, "max")
+  await cleanup()
+})
+
+test("engine caches override files by mtime+size and hot-reloads edits", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    presets: [{ match: "qoder-cn/dfmodel", rulesFile: "presets/deepseek.md" }],
+    inject: { boost: false },
+  })
+  writeText(path.join(env.wsCfgDir, "presets", "deepseek.md"), "PRESET-V1", 1000)
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  const mk = () => ({
+    sessionID: "s1",
+    agent: "build",
+    model: { id: "qoder-cn/dfmodel", providerID: "magpie" },
+    system: [{ type: "text", text: "Host." }],
+    messages: [],
+  })
+  const e1: any = mk()
+  await h.fireSession("context", e1)
+  assert.match(e1.system[0].text, /PRESET-V1/)
+  writeText(path.join(env.wsCfgDir, "presets", "deepseek.md"), "PRESET-V2-LONGER", 9000)
+  const e2: any = mk()
+  await h.fireSession("context", e2)
+  assert.match(e2.system[0].text, /PRESET-V2-LONGER/)
+  assert.doesNotMatch(e2.system[0].text, /PRESET-V1/)
+  await cleanup()
 })

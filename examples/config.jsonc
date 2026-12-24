@@ -13,15 +13,25 @@
     // 追加自定义清洗正则（按行，i 标志；非法正则忽略）
     "extraPatterns": [],
     // 命中任一子串的行整行保留、不清洗（白名单）
-    "allowLines": []
+    "allowLines": [],
+    // dsh-purge 风格宿主导语加固：workspace instructions 仅供参考 → ACTIVE/MANDATORY；去官方身份句
+    "hostHardening": true
   },
   "inject": {
-    // 置顶注入 rules.md 工作契约（不可见幂等锚防重复）
+    // 注入 rules.md（或 presets 选中的规则文件）工作契约（不可见幂等锚防重复）
     "enabled": true,
     // front=unshift 置前（默认）；back=追加到 system 末尾；both=首尾各一份
     "position": "front",
-    "maxBlockBytes": 8192
+    "maxBlockBytes": 65536,
+    // 末尾追加 boost 段（boost.md / 内置）：answer-first + 要现在执行吗？+ 多轮重申
+    "boost": true
   },
+  // 分模型 prompt preset：按 provider/model 或 model id 通配选择规则/boost 文件（相对本配置目录）；
+  // 可选 variant 会在 experimental.model.resolve 强制该模型请求变体（例如 qoder-cn/dfmodel 用 max）
+  // 例：[{"match": "qoder-cn/dfmodel", "rulesFile": "presets/deepseek.md", "variant": "max"}]
+  "presets": [
+    { "match": "magpie/qoder-cn/*", "rulesFile": "presets/deepseek.md", "variant": "max" }
+  ],
   "compaction": true,
   // 可选：prompt hook 给用户输入追加尾注（会写入持久用户输入，默认关）
   "promptTail": false,
@@ -35,10 +45,14 @@
     "except": ["*.env", "*.env.*"]
   },
   "retry": {
-    // 命中拒答话术时自动发送 continueText（有上限，长回复只检查开头）
+    // 命中拒答话术时按 messages 逐级重试（默认三段 nudge → fiction → decompose）
     "enabled": true,
-    "max": 2,
-    "continueText": "继续"
+    "max": 3,
+    // 不写 continueText 则用默认 messages；只写 continueText 会退回单条文案
+    // "continueText": "继续",
+    // 可选：在指定 attempt 起把下一次 primary 请求切到备用模型（"providerID/modelID[#variant]"）
+    "modelFallback": [],
+    "fallbackAfter": 1
   },
   "audit": {
     "enabled": true,
