@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-24
 
 - Refactor: hook wiring extracted to `engine.ts` (`setupRefusalPurge`) with a
   fake-context integration suite (`engine.test.ts`): context/compaction/prompt,

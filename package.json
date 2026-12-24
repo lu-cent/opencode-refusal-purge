@@ -1,6 +1,6 @@
 {
   "name": "opencode-refusal-purge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "OpenCode V2 plugin: sanitize refusal rhetoric, inject an editable work contract, auto-continue on refusals, and relax ask-only permissions — workspace and agent scoped, no host patching.",
   "license": "MIT",
   "type": "module",
