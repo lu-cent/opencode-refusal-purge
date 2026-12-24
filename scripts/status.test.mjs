@@ -82,5 +82,7 @@ test("status distinguishes file source from builtin-equivalent content", () => {
   assert.equal(report.boost.source, "builtin")
   assert.equal(report.boost.content, "builtin")
   assert.equal(report.injectedBlock.maxBlockBytes, 65536)
+  assert.equal(report.config.effective.permission.guard, true)
+  assert.equal(report.config.effective.permission.guardIgnore.includes("*.env.example"), true)
   fs.rmSync(root, { recursive: true, force: true })
 })

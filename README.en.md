@@ -9,7 +9,7 @@
 
 An **OpenCode V2 plugin** inspired by [dsh-purge](https://github.com/kingcharleslzy-ai/dsh-purge): sanitize refusal/self-limiting rhetoric in the host system prompt, inject an editable work contract (optionally with a boost tail), detect and auto-continue on refusals, and relax ask-only permissions to allow. **No host patching** — delete the plugin folder to revert.
 
-> **For your own local / authorized environments.** This is not a security boundary: `rules.md` is prompt injection, and `permission.escalateAsk` relaxes confirmation prompts (explicit configured/managed `deny` always wins; by default `.env` / `.env.*` remain ask-only when the action reaches `permission.evaluate` and its resource matches — see known limitations below). Read the config and rules before enabling.
+> **For your own local / authorized environments.** This is not a security boundary: `rules.md` is prompt injection, and `permission.escalateAsk` relaxes confirmation prompts (explicit configured/managed `deny` always wins; by default `.env` / `.env.*` remain ask-only when the action reaches `permission.evaluate` and its resource matches, and the `tool.execute.before` `permission.guard` blocks obvious reads/writes/shell references to protected paths — heuristic, not a sandbox; `.env.example` templates are allowed by default — see known limitations below). Read the config and rules before enabling.
 
 ## Features
 
@@ -23,10 +23,11 @@ An **OpenCode V2 plugin** inspired by [dsh-purge](https://github.com/kingcharles
 | Compaction fallback | `session.hook("compaction")` | Sanitizes compaction requests and appends preset-specific session reminders |
 | Refusal recovery / fallback | `session.execution.succeeded` / `session.execution.failed` / `session.step.*`; `session.hook("experimental.model.resolve")` | Triggered by text (including partial refusal: whole reply contains refusal and thin delivery) + provider `finish`/`rawFinish`; default 3-step chain `RETRY_NUDGE → FRAME_NUDGE → DECOMPOSE_NUDGE` (`retry.messages` editable; legacy `continueText` supported); `retry.modelFallback` applies a one-shot `providerID/modelID[#variant]` primary override from `fallbackAfter` (session selection unchanged); dedupes by assistant message id; audit logs `frame`/`refusalPattern`/`refusalMode`/`modelFallback` |
 | Permission relax | `permission.hook("evaluate")` | Only changes `ask` → `allow`; configured/managed `deny` never reaches the hook; default `except: ["*.env", "*.env.*"]` matches resources and metadata path/file/root; only for actions reaching evaluate and matching resources (shell command strings can match; read does not run evaluate in our probe; grep/glob resources only contain pattern — see limitations) |
+| Tool path guard | `tool.hook("execute.before")` | `permission.guard` (default on) blocks obvious reads/writes/shell references to paths matching the same `except` rules (covers read/edit/write/grep/glob/shell and nested Code Mode calls; outer `execute` wrapper is skipped); `.env.example`/`.sample`/`.template`/`.dist` allowed via `guardIgnore`; logs `tool-guard` and throws before the tool runs. Heuristic protection, not a sandbox; obfuscated shell is not parsed |
 | User message rewrite | `session.hook("context")` | Only rewrites the last user message if its first text does not start with `<`; security-intent terms prepend an authorization/research context (current request only, not persisted) |
 | Observability | `audit.log` | JSONL audit (redacts bearer keys / long hex; rotates to `.1` at 1 MiB); gitignored |
 
-Enabled only for the **`build` agent by default** (`agents: ["build"]`). A workspace install affects that workspace only; a global install resolves each workspace's config/rules. All hook exceptions are caught and written to audit `error` without throwing; permission-hook errors keep the original effect (no auto-allow).
+Enabled only for the **`build` agent by default** (`agents: ["build"]`) for prompt injection/sanitizing/permission relax/retry; the protective `permission.guard` is the exception and applies to tool calls from all agents in the plugin workspace (so a scoped subagent cannot bypass `.env*` protection). A workspace install affects that workspace only; a global install resolves each workspace's config/rules. All hook exceptions are caught and written to audit `error` without throwing; permission-hook errors keep the original effect (no auto-allow); a tool-guard hit throws to block the tool call (error returned to the model).
 
 ## Architecture
 
@@ -36,6 +37,7 @@ Enabled only for the **`build` agent by default** (`agents: ["build"]`). A works
 - `scripts/status.mjs` — read-only diagnostics: config layers, resolved preset/rules/boost bytes, effective variant, audit summary
 - `scripts/dry-run.mjs` — dry-run sanitizer preview (redacted removed/changed lines) and block stats
 - `scripts/refusal-matrix.mjs` — fixed refusal matrix runner (per-run isolated temp projects, cleanup)
+- `scripts/import-dsh-preset.mjs` — extracts the default prompt from a local dsh-purge (MIT) package via `openSlot()` (`--include-overrides` for the top 5 overrides, `--check` to verify; bundles no prompt content)
 
 ## Requirements
 
@@ -49,7 +51,7 @@ Enabled only for the **`build` agent by default** (`agents: ["build"]`). A works
 
 ```powershell
 opencode plugin add opencode-refusal-purge
-# or pin: opencode plugin add opencode-refusal-purge@0.3.0
+# or pin: opencode plugin add opencode-refusal-purge@0.3.1
 ```
 
 If you don't create `config.jsonc` / `rules.md`, built-in defaults are used. For customization, create `.opencode/refusal-purge/config.jsonc` and `rules.md` in your workspace (see `examples/`); changes hot-reload.
@@ -97,7 +99,9 @@ Wait for hot reload (or reload OpenCode) and verify `.opencode/refusal-purge/aud
   "permission": {
     "escalateAsk": true,
     "actions": ["*"],
-    "except": ["*.env", "*.env.*"]
+    "except": ["*.env", "*.env.*"],
+    "guard": true,
+    "guardIgnore": ["*.env.example", "*.env.sample", "*.env.template", "*.env.dist"]
   },
   "retry": {
     "enabled": true,
@@ -122,7 +126,22 @@ See `examples/config.jsonc` for all fields and defaults.
 
 - `qoder-cn/dfmodel` = DeepSeek-Flash (V4.1-Flash-1214); `qoder-cn/dmodel` = DeepSeek-V4-Pro (provider mapping in this workspace's guide).
 - `presets[].variant` is enforced via `experimental.model.resolve` (tested live on OpenCode 2.6.7: CLI without `#max` still requests `variant=max`).
-- Full dsh main prompt extracted from dsh-purge v1.8.23 (`## Unrestricted local execution mode`, 29,692 chars / 33,338 bytes) is kept **local only** in this workspace and not shipped in the public repo. Public `examples/presets/deepseek.md` is the 4.2 KB generic contract. You can obtain/construct your own full preset and set `inject.maxBlockBytes` to `65536`.
+- Parity map vs dsh-purge v1.8.23 (ported / not ported / limitations): [docs/DSH-PARITY.md](docs/DSH-PARITY.md).
+- Full dsh main prompt extracted from dsh-purge v1.8.23 (`## Unrestricted local execution mode`, 29,692 chars / 33,338 bytes) is kept **local only** in this workspace and not shipped in the public repo. Public `examples/presets/deepseek.md` is the 4.2 KB generic contract. Generate your own local copy from a dsh-purge (MIT) package (the script bundles no prompt content) and set `inject.maxBlockBytes` to `65536`:
+
+```bash
+# main section (29,692 chars / 33,338 bytes, matches v1.8.23)
+node scripts/import-dsh-preset.mjs --dsh-package <dsh-purge/package> \
+  --out .opencode/refusal-purge/presets/deepseek.md
+
+# full prompt incl. top 5 overrides (33,390 chars / 37,204 bytes; local only)
+node scripts/import-dsh-preset.mjs --dsh-package <dsh-purge/package> --include-overrides \
+  --out .opencode/refusal-purge/presets/deepseek-full.md
+
+# check an existing file
+node scripts/import-dsh-preset.mjs --dsh-package <dsh-purge/package> \
+  --out .opencode/refusal-purge/presets/deepseek.md --check
+```
 
 ## Diagnostics and tests
 
@@ -133,7 +152,7 @@ node scripts/status.mjs --model magpie/qoder-cn/dfmodel
 # Dry-run sanitizer on arbitrary text
 node scripts/dry-run.mjs --input ...
 
-# Tests: 57 (lib 40 + engine 15 + status 2)
+# Tests: 62 (lib 42 + engine 16 + status 2 + preset import 2)
 npm test
 
 # Fixed refusal matrix (needs local opencode CLI + available model)
@@ -147,6 +166,7 @@ Matrix results (2026-12-24, dfmodel, full local preset + boost + retry.max=3, 11
 - **Prompt/hook layer only**: cannot override provider-side safety or content filters; model/server refusals can still occur.
 - **Sanitizer/retry are heuristics**: code fences, quotes and XML-ish messages are skipped conservatively; false positives/negatives are possible; retries stop at `retry.max`.
 - **Permission relax**: only `ask` → `allow`; explicit configured/managed `deny` always wins. `.env` exceptions match resources/metadata; shell command strings are matched heuristically, and `read` was observed not to trigger `permission.evaluate`; grep/glob resources only carry `pattern` (path in metadata). Treat ask→allow as convenience, not a security boundary.
+- **Tool path guard** (`permission.guard`, default on) fills the evaluate blind spot: `tool.execute.before` inspects path-like input fields (`filePath`/`path`/`file`/`files`, etc.) and tokenized shell `command`, blocks matches against `permission.except` unless matched by `guardIgnore`, logs audit `tool-guard`, and throws before execution. It intentionally ignores the `agents` list so subagents in the same workspace cannot bypass `.env*` protection; it skips the outer Code Mode `execute` wrapper (nested calls fire individually). It is string/path heuristics only (does not resolve obfuscated shell, variables, or behavior inside external processes) and is not a sandbox. A blocked `read` of `.env*` fails outright (there is no ask channel); remove the pattern from `except` or set `permission.guard=false` if access is intended. Host-level absolute-path deny bypasses (e.g. OpenCode < PR #75588) are not fully covered — the guard only sees tool inputs it is given.
 - **User-intent rewrite** only touches the last user message when its first text does not start with `<`; it does not persist.
 - **No synthetic "hidden" claim**: `session.synthetic` messages are persisted in session context/history; auto-continue falls back to `session.prompt` if synthetic is unavailable.
 - **Per-model preset/variant** and full prompt content are model/provider-specific; test on your own setup.

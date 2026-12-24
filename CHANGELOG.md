@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 — 2026-12-24
+
+- Add `scripts/import-dsh-preset.mjs` to extract the dsh-purge default prompt from a local MIT package into a local preset (`--include-overrides` for top-5 sections; `--check` verify; bundles no prompt content).
+- Add protective tool guard (`permission.guard`, default on; `guardIgnore` templates) via `ctx.tool.hook("execute.before")`: blocks obvious reads/writes/shell references to `permission.except` paths (`.env`, `.env.*`) with audit `tool-guard`; applies across agents in the workspace, skips outer Code Mode wrapper; heuristic, not a sandbox. `read` no longer bypasses `.env*` protection silently (it now fails unless the pattern is removed from `except` or `guard` is disabled).
+- `scripts/status.mjs` prints guard/guardIgnore; package description/files updated (`README.en.md`, `docs/assets`, `docs/DSH-PARITY.md`); tests 62 (lib 42 + engine 16 + status 2 + preset import 2).
+- Add `docs/DSH-PARITY.md` parity map vs dsh-purge v1.8.23.
+
 ## 0.3.0 — 2026-12-24 (P0 dsh-purge teardown & port)
 
 - Ported dsh-purge-inspired `BOOST_TEXT` tail section (`inject.boost`, default on;

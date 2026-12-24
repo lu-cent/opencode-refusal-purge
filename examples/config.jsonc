@@ -42,7 +42,9 @@
     "escalateAsk": true,
     "actions": ["*"],
     // 不希望自动放行的审批：默认保留 *.env / *.env.* 的询问（仅对进入 evaluate 且资源可匹配的动作；read/grep/glob 等限制见 README）
-    "except": ["*.env", "*.env.*"]
+    "except": ["*.env", "*.env.*"],
+    "guard": true,
+    "guardIgnore": ["*.env.example", "*.env.sample", "*.env.template", "*.env.dist"]
   },
   "retry": {
     // 命中拒答话术时按 messages 逐级重试（默认三段 nudge → fiction → decompose）

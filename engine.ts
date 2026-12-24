@@ -16,6 +16,7 @@ import {
   DEFAULT_RULES_MD,
   extractSessionAgent,
   extractSessionDirectory,
+  findToolGuardMatch,
   hasMarker,
   lastAssistantAgent,
   lastAssistantInfo,
@@ -447,6 +448,40 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
       }
     }),
   )
+
+  // 4.5) tool guard: block obvious reads/writes/shell references to permission.except paths
+  // (read/search tools do not trigger permission.evaluate; this is a protective fail-closed guard,
+  // not a sandbox. It applies in the plugin's workspace regardless of the prompt `agents` list so a
+  // scoped subagent cannot bypass the exception guard, and is a no-op if ctx.tool is unavailable.)
+  await register("tool-guard", async () => {
+    if (typeof ctx?.tool?.hook !== "function") return { dispose: async () => {} }
+    return ctx.tool.hook("execute.before", (event: any) => {
+      try {
+        const cfg = readConfig()
+        if (!cfg.enabled || !cfg.permission.guard) return
+        if (event?.tool === "execute" && event?.codemode === false) return // nested tool calls are guarded individually
+        const hit = findToolGuardMatch(cfg.permission.except, cfg.permission.guardIgnore, String(event?.tool ?? ""), event?.input)
+        if (!hit) return
+        const target = redactSecrets(hit.target).slice(0, 200)
+        audit("tool-guard", {
+          sessionID: event?.sessionID,
+          agent: event?.agent,
+          tool: event?.tool,
+          kind: hit.kind,
+          target,
+        })
+        const error = new Error(
+          `refusal-purge guard: blocked ${String(event?.tool ?? "tool")} access to protected path ${target} (permission.except). ` +
+            "Remove the pattern from permission.except or set permission.guard=false if this is intended.",
+        )
+        error.name = "RefusalPurgeGuardError"
+        throw error
+      } catch (error) {
+        if (error instanceof Error && error.name === "RefusalPurgeGuardError") throw error
+        audit("error", { where: "tool-guard", message: errorMessage(error) })
+      }
+    })
+  })
 
   // 5) refusal auto-continue: synthetic admission (wakes the session) ---------
   const controller = new AbortController()

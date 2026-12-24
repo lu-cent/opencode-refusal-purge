@@ -45,6 +45,7 @@ function readAudit(file: string): any[] {
 function makeCtx(workspace: string) {
   const sessionHooks = new Map<string, Array<(event: any) => any>>()
   const permissionHooks: Array<(event: any) => any> = []
+  const toolHooks: Array<(event: any) => any> = []
   const prompts: any[] = []
   const synthetics: any[] = []
   const sessions = new Map<string, any>()
@@ -80,6 +81,12 @@ function makeCtx(workspace: string) {
         return { dispose: async () => disposed.push("permission") }
       },
     },
+    tool: {
+      hook: async (name: string, cb: (event: any) => any) => {
+        if (name === "execute.before") toolHooks.push(cb)
+        return { dispose: async () => disposed.push(`tool:${name}`) }
+      },
+    },
     event: {
       subscribe: (_options: any) => ({
         [Symbol.asyncIterator]: () => ({
@@ -100,12 +107,15 @@ function makeCtx(workspace: string) {
   const firePermission = async (event: any) => {
     for (const cb of permissionHooks) await cb(event)
   }
+  const fireTool = async (event: any) => {
+    for (const cb of toolHooks) await cb(event)
+  }
   const emit = (event: any) => {
     const waiter = waiters.shift()
     if (waiter) waiter({ value: event, done: false })
     else queue.push(event)
   }
-  return { ctx, fireSession, firePermission, emit, prompts, synthetics, sessions, contexts, disposed }
+  return { ctx, fireSession, firePermission, fireTool, emit, prompts, synthetics, sessions, contexts, disposed }
 }
 
 test("engine context injects rules, sanitizes and rewrites only the last non-XML user message", async () => {
@@ -556,5 +566,41 @@ test("engine caches override files by mtime+size and hot-reloads edits", async (
   await h.fireSession("context", e2)
   assert.match(e2.system[0].text, /PRESET-V2-LONGER/)
   assert.doesNotMatch(e2.system[0].text, /PRESET-V1/)
+  await cleanup()
+})
+
+test("engine tool guard blocks protected paths and shell references with audit, and respects config toggle", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], inject: { boost: false } })
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+
+  await assert.rejects(
+    () => h.fireTool({ tool: "read", codemode: true, sessionID: "s1", agent: "build", input: { filePath: "/repo/.env" } }),
+    /refusal-purge guard/,
+  )
+  await assert.rejects(
+    () => h.fireTool({ tool: "edit", codemode: true, sessionID: "s1", agent: "build", input: { filePath: ".env.local", diff: "x" } }),
+    /refusal-purge guard/,
+  )
+  await assert.rejects(
+    () => h.fireTool({ tool: "shell", codemode: true, sessionID: "s1", agent: "general", input: { command: "cat .env.production | head" } }),
+    /refusal-purge guard/,
+  )
+  // templates and normal files pass
+  await h.fireTool({ tool: "read", codemode: true, sessionID: "s1", agent: "build", input: { filePath: "/repo/.env.example" } })
+  await h.fireTool({ tool: "read", codemode: true, sessionID: "s1", agent: "build", input: { filePath: "/repo/src/app.ts" } })
+  // outer code-mode wrapper is skipped; nested calls are guarded individually
+  await h.fireTool({ tool: "execute", codemode: false, sessionID: "s1", agent: "build", input: { code: "read('.env')" } })
+
+  const blocked = readAudit(env.auditFile).filter((e) => e.event === "tool-guard")
+  assert.equal(blocked.length, 3)
+  assert.deepEqual(blocked.map((e) => e.tool), ["read", "edit", "shell"])
+  assert.equal(blocked.some((e) => e.agent === "general" && e.target === ".env.production"), true)
+  assert.equal(readAudit(env.auditFile).some((e) => e.event === "error" && e.where === "tool-guard"), false)
+
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], inject: { boost: false }, permission: { guard: false } }, 9000)
+  await h.fireTool({ tool: "read", codemode: true, sessionID: "s1", agent: "build", input: { filePath: "/repo/.env" } })
+  assert.equal(readAudit(env.auditFile).filter((e) => e.event === "tool-guard").length, 3)
   await cleanup()
 })

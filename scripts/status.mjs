@@ -278,7 +278,7 @@ if (asJson) {
   console.log(
     `inject: enabled=${effective.inject.enabled} position=${effective.inject.position} rulesBytes=${report.injectedBlock.rulesBytes} boostBytes=${report.injectedBlock.boostBytes} maxBlockBytes=${effective.inject.maxBlockBytes} presets=${report.injectedBlock.presets} hostHardening=${effective.sanitize.hostHardening} effectiveVariant=${report.effectiveVariant ?? "(unspecified)"}`,
   )
-  console.log(`permission: escalateAsk=${effective.permission.escalateAsk} actions=${effective.permission.actions.join(",")} except=${effective.permission.except.join(",")}`)
+  console.log(`permission: escalateAsk=${effective.permission.escalateAsk} actions=${effective.permission.actions.join(",")} except=${effective.permission.except.join(",")} guard=${effective.permission.guard} guardIgnore=${effective.permission.guardIgnore.join(",")}`)
   console.log(
     `retry: enabled=${effective.retry.enabled} max=${effective.retry.max} messages=${effective.retry.messages.length} fallback=${effective.retry.modelFallback.join(",") || "none"}@${effective.retry.fallbackAfter}`,
   )

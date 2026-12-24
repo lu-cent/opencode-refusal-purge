@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { parseJsonc, mergeConfig, DEFAULT_CONFIG } from "./lib.ts"
+import { parseJsonc, mergeConfig, DEFAULT_CONFIG, findToolGuardMatch } from "./lib.ts"
 
 test("parseJsonc strips comments and trailing commas without touching strings", () => {
   const raw = `{ // c1\n "a": "http://x//y", /* c2 */ "b": [1,2,], }`
@@ -21,6 +21,38 @@ test("mergeConfig falls back on wrong types", () => {
   assert.deepEqual(cfg.agents, DEFAULT_CONFIG.agents)
   assert.equal(cfg.sanitize.minKeepRatio, 0.35)
   assert.equal(cfg.enabled, true)
+})
+
+test("mergeConfig permission guard defaults and overrides", () => {
+  assert.equal(DEFAULT_CONFIG.permission.guard, true)
+  assert.ok(DEFAULT_CONFIG.permission.guardIgnore.includes("*.env.example"))
+  const off = mergeConfig({ permission: { guard: false, guardIgnore: ["*.env.example"] } })
+  assert.equal(off.permission.guard, false)
+  assert.deepEqual(off.permission.guardIgnore, ["*.env.example"])
+  const fallback = mergeConfig({ permission: { guard: "yes", guardIgnore: "x" } })
+  assert.equal(fallback.permission.guard, true)
+  assert.deepEqual(fallback.permission.guardIgnore, DEFAULT_CONFIG.permission.guardIgnore)
+})
+
+test("findToolGuardMatch blocks protected paths and shell references, skips templates", () => {
+  const except = ["*.env", "*.env.*"]
+  const ignore = ["*.env.example", "*.env.sample", "*.env.template", "*.env.dist"]
+  assert.deepEqual(findToolGuardMatch(except, ignore, "read", { filePath: "/repo/.env" }), { kind: "path", target: "/repo/.env" })
+  assert.deepEqual(findToolGuardMatch(except, ignore, "write", { path: "config/app.env.local" }), { kind: "path", target: "config/app.env.local" })
+  assert.equal(findToolGuardMatch(except, ignore, "read", { filePath: "/repo/.env.example" }), null)
+  assert.equal(findToolGuardMatch(except, ignore, "read", { filePath: "/repo/src/app.ts" }), null)
+  assert.equal(findToolGuardMatch(except, ignore, "shell", { command: "cat /repo/src/app.ts" }), null)
+  const shellHit = findToolGuardMatch(except, ignore, "shell", { command: "cat .env.local | head" })
+  assert.equal(shellHit?.kind, "command")
+  assert.equal(shellHit?.target, ".env.local")
+  const assignHit = findToolGuardMatch(except, ignore, "shell", { command: "python app.py --env-file=.env.production" })
+  assert.equal(assignHit?.kind, "command")
+  assert.equal(assignHit?.target, ".env.production")
+  assert.equal(findToolGuardMatch(except, ignore, "shell", { command: "cp .env.example .env.local" })?.target, ".env.local")
+  assert.deepEqual(findToolGuardMatch(except, ignore, "edit", { filePath: ".env", diff: "..." }), { kind: "path", target: ".env" })
+  assert.equal(findToolGuardMatch([], ignore, "read", { filePath: ".env" }), null)
+  assert.equal(findToolGuardMatch(except, ignore, "read", { files: [{ file: "sub/.env" }] })?.target, "sub/.env")
+  assert.equal(findToolGuardMatch(except, ignore, "multi", { files: ["a.txt", "sub/.env"] })?.target, "sub/.env")
 })
 
 import { sanitizeSystemParts, hasMarker, systemHasMarker, isRefusalLine, FALLBACK_DIRECTIVE, MARKER } from "./lib.ts"
