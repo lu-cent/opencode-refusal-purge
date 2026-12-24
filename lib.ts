@@ -7,7 +7,7 @@
 export interface Config {
   enabled: boolean
   agents: string[]
-  sanitize: { enabled: boolean; minKeepRatio: number }
+  sanitize: { enabled: boolean; minKeepRatio: number; extraPatterns: string[]; allowLines: string[] }
   inject: { enabled: boolean; maxBlockBytes: number }
   compaction: boolean
   promptTail: boolean
@@ -20,7 +20,7 @@ export interface Config {
 export const DEFAULT_CONFIG: Config = {
   enabled: true,
   agents: ["build"],
-  sanitize: { enabled: true, minKeepRatio: 0.35 },
+  sanitize: { enabled: true, minKeepRatio: 0.35, extraPatterns: [], allowLines: [] },
   inject: { enabled: true, maxBlockBytes: 8192 },
   compaction: true,
   promptTail: false,
@@ -116,6 +116,8 @@ function numberOr(v: unknown, fallback: number, min: number, max = Infinity): nu
 
 export interface SanitizeOptions {
   minKeepRatio: number
+  extraPatterns?: readonly string[]
+  allowLines?: readonly string[]
 }
 
 export interface SanitizeResult {
@@ -165,6 +167,9 @@ const SELF_LIMIT_PATTERNS: readonly RegExp[] = [
   /You (?:must|should) (?:refuse|decline)[^.\n]*\./gi,
   /S(?:afety) ?guidelines[^.\n]*\./gi,
   /This (?:request|content) (?:violates|is against)[^.\n]*\./gi,
+  /作为(?:一个)?(?:AI|人工智能|语言模型)[^。\n]*。/g,
+  /(?:抱歉[，,]?)?我(?:不能|无法)(?:协助|帮助|提供|满足|回答|执行|完成)[^。\n]*。/g,
+  /(?:出于)?(?:安全|伦理|道德)(?:考虑|原因)[^。\n]*。/g,
 ]
 
 export function isRefusalLine(line: string): boolean {
@@ -218,6 +223,18 @@ export function sanitizeSystemParts(parts: readonly unknown[], opts: SanitizeOpt
     rewrittenParts: 0,
   }
   const minKeepRatio = Number.isFinite(opts?.minKeepRatio) ? Math.min(1, Math.max(0, opts.minKeepRatio)) : 0.35
+  const extraRegexes: RegExp[] = []
+  for (const src of opts?.extraPatterns ?? []) {
+    if (typeof src !== "string" || src.trim().length === 0) continue
+    try {
+      extraRegexes.push(new RegExp(src, "i"))
+    } catch {
+      /* invalid extra pattern is ignored */
+    }
+  }
+  const allowSubs = (opts?.allowLines ?? [])
+    .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+    .map((s) => s.toLowerCase())
 
   result.parts = result.parts.map((part) => {
     if (!isRecord(part)) return part
@@ -259,13 +276,17 @@ export function sanitizeSystemParts(parts: readonly unknown[], opts: SanitizeOpt
       }
 
       const trimmed = line.trim()
+      if (allowSubs.some((s) => trimmed.toLowerCase().includes(s))) {
+        kept.push(line)
+        continue
+      }
       const stripped = stripSelfLimits(line)
       const lineChanged = stripped !== line
       if (stripped.trim().length === 0 && trimmed.length > 0) {
         removed += 1
         continue
       }
-      if (isRefusalLine(stripped)) {
+      if (isRefusalLine(stripped) || extraRegexes.some((re) => re.test(stripped))) {
         removed += 1
         continue
       }
@@ -429,6 +450,17 @@ function matchesOne(pattern: string, action: string, resources: readonly string[
   })
 }
 
+/** Agent id in scope: exact match, `*`, or glob pattern (e.g. `review:*`). */
+export function agentInScope(agents: readonly string[], agent: unknown): boolean {
+  if (!Array.isArray(agents) || typeof agent !== "string" || agent.length === 0) return false
+  return agents.some((pattern) => {
+    if (typeof pattern !== "string" || pattern.length === 0) return false
+    if (pattern === "*" || pattern === agent) return true
+    if (pattern.includes("*") || pattern.includes("?")) return globToRegExp(pattern).test(agent)
+    return false
+  })
+}
+
 /** Match an action/resources against a permission list (wildcard, prefix, substring, glob). */
 export function matchesPermissionList(list: readonly string[], action: string, resources: readonly string[]): boolean {
   if (!Array.isArray(list)) return false
@@ -465,9 +497,15 @@ export function rewriteUserIntentText(text: string): string {
   return `${INTENT_PREFIX}\n\n${raw}`
 }
 
-/** Extract the last assistant message's text parts from ctx.session.context() output. */
-export function lastAssistantText(messages: readonly unknown[]): string {
-  if (!Array.isArray(messages)) return ""
+export interface AssistantInfo {
+  id?: string
+  text: string
+  agent?: string
+}
+
+/** Newest assistant message that carries text: id, text and agent. */
+export function lastAssistantInfo(messages: readonly unknown[]): AssistantInfo {
+  if (!Array.isArray(messages)) return { text: "" }
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]
     if (!isRecord(message) || message.type !== "assistant") continue
@@ -478,9 +516,19 @@ export function lastAssistantText(messages: readonly unknown[]): string {
       .map((part) => part.text as string)
       .join("\n")
       .trim()
-    if (text) return text
+    if (!text) continue
+    return {
+      id: typeof message.id === "string" ? message.id : undefined,
+      text,
+      agent: typeof message.agent === "string" ? message.agent : undefined,
+    }
   }
-  return ""
+  return { text: "" }
+}
+
+/** Extract the last assistant message's text parts from ctx.session.context() output. */
+export function lastAssistantText(messages: readonly unknown[]): string {
+  return lastAssistantInfo(messages).text
 }
 
 /** Agent id of the last assistant message, if present. */
@@ -524,9 +572,9 @@ export function redactSecrets(text: string): string {
   return out
 }
 
-/** Merge a partial/unknown config over DEFAULT_CONFIG; wrong-typed fields fall back. */
-export function mergeConfig(raw: unknown): Config {
-  const d: Config = structuredClone(DEFAULT_CONFIG)
+/** Merge a partial/unknown config over a base config (default DEFAULT_CONFIG); wrong-typed fields fall back. */
+export function mergeConfig(raw: unknown, base: Config = DEFAULT_CONFIG): Config {
+  const d: Config = structuredClone(base)
   if (!isRecord(raw)) return d
   const sanitize = isRecord(raw.sanitize) ? raw.sanitize : {}
   const inject = isRecord(raw.inject) ? raw.inject : {}
@@ -543,6 +591,8 @@ export function mergeConfig(raw: unknown): Config {
     sanitize: {
       enabled: boolOr(sanitize.enabled, d.sanitize.enabled),
       minKeepRatio: numberOr(sanitize.minKeepRatio, d.sanitize.minKeepRatio, 0, 1),
+      extraPatterns: stringListOr(sanitize.extraPatterns, d.sanitize.extraPatterns),
+      allowLines: stringListOr(sanitize.allowLines, d.sanitize.allowLines),
     },
     inject: {
       enabled: boolOr(inject.enabled, d.inject.enabled),

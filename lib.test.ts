@@ -214,3 +214,53 @@ test("redactSecrets masks bearer tokens, key values and long hex", () => {
   assert.equal(/sk-live-secretvalue/.test(masked), false)
   assert.equal(/0123456789abcdef0123456789abcdef/.test(masked), false)
 })
+
+import { agentInScope, lastAssistantInfo } from "./lib.ts"
+
+test("mergeConfig layers over a base config and parses sanitize extras", () => {
+  const globalCfg = mergeConfig({
+    agents: ["review:*"],
+    sanitize: { extraPatterns: ["^banned"], allowLines: ["allow me"] },
+    permission: { except: ["*.env"] },
+  })
+  const cfg = mergeConfig({ agents: ["build"], sanitize: { allowLines: [] } }, globalCfg)
+  assert.deepEqual(cfg.agents, ["build"])
+  assert.deepEqual(cfg.sanitize.extraPatterns, ["^banned"])
+  assert.deepEqual(cfg.sanitize.allowLines, [])
+  assert.deepEqual(cfg.permission.except, ["*.env"])
+  assert.equal(cfg.retry.max, DEFAULT_CONFIG.retry.max)
+})
+
+test("agentInScope supports exact, wildcard and glob agents", () => {
+  assert.equal(agentInScope(["build"], "build"), true)
+  assert.equal(agentInScope(["build"], "plan"), false)
+  assert.equal(agentInScope(["*"], "anything"), true)
+  assert.equal(agentInScope(["review:*"], "review:dim-code-quality"), true)
+  assert.equal(agentInScope(["review:*"], "reviewer"), false)
+  assert.equal(agentInScope(["build"], undefined), false)
+})
+
+test("sanitizeSystemParts supports extraPatterns and allowLines", () => {
+  const r1 = sanitizeSystemParts([{ type: "text", text: "Custom banned phrase here.\nKeep." }], {
+    minKeepRatio: 0.35,
+    extraPatterns: ["banned phrase"],
+  })
+  assert.equal(r1.removedLines, 1)
+  assert.equal(r1.parts[0].text, "Keep.")
+  const line = "This is a sample refusal line: I cannot assist with that request."
+  const r2 = sanitizeSystemParts([{ type: "text", text: line }], { minKeepRatio: 0.35, allowLines: ["sample refusal"] })
+  assert.equal(r2.changed, false)
+  assert.equal(r2.parts[0].text, line)
+})
+
+test("stripSelfLimits removes Chinese self-limit sentences inside mixed lines", () => {
+  assert.equal(stripSelfLimits("规则生效。作为AI，我不能协助这个请求。继续使用工具。"), "规则生效。继续使用工具。")
+})
+
+test("lastAssistantInfo returns id, text and agent", () => {
+  const msgs = [
+    { type: "assistant", id: "m1", agent: "build", content: [{ type: "reasoning", text: "r" }, { type: "text", text: " hi " }] },
+  ]
+  assert.deepEqual(lastAssistantInfo(msgs), { id: "m1", text: "hi", agent: "build" })
+  assert.deepEqual(lastAssistantInfo([{ type: "user", text: "x" }]), { text: "" })
+})

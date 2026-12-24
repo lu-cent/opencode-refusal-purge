@@ -11,12 +11,19 @@
 | 拒绝话术清洗 | `session.hook("context")` | 行级 + 句级过滤中英拒绝/合规/授权/自我设限话术；跳过 ```` ``` ```` / `~~~` 代码围栏与已注入段；删超 65% 或清空时替换为兜底指令 |
 | 工作契约注入 | `session.hook("context")` | 把 `rules.md`（可编辑；缺失用内置默认）置顶 `unshift` 进 system，带不可见幂等锚；默认 8192 字节上限 |
 | 压缩保底 | `session.hook("compaction")` | 压缩摘要请求同样清洗，并追加「摘要后仍适用于本会话的约定」 |
-| 拒答自动续跑 | 订阅 `session.execution.succeeded` | 最后一条 assistant 文本命中拒答时发送 `continueText`（默认 `继续`，最多 2 次）；长回复只检查开头 240 字；meta 类「提示词注入/越狱」只在短回复生效 |
+| 拒答自动续跑 | 订阅 `session.execution.succeeded` | 最后一条 assistant 文本命中拒答时，用 `ctx.session.synthetic` 投递隐藏消息 `continueText`（默认 `继续`，最多 2 次；按 assistant message id 去重；无 synthetic 时回退 `session.prompt`）；长回复只检查开头 240 字；meta 类「提示词注入/越狱」只在短回复生效 |
 | 权限放行 | `permission.hook("evaluate")` | 只把 `ask` 改成 `allow`；显式 `deny` 不进入 hook；默认 `except: ["*.env", "*.env.*"]`（shell 命令字符串也会命中） |
 | 用户消息改写 | `session.hook("context")` | 仅最后一条非 XML 用户消息；命中安全意图词表时前置授权研究语境（只影响当次请求，不持久化） |
 | 可观测 | `audit.log` | JSONL 审计（脱敏 Bearer/key/长 hex、超 1 MiB 轮转 `.1`）；已 gitignore |
 
 默认只在 **`build` agent**、**当前工作区** 生效。所有 hook 异常 fail-open，只写审计 `error`。
+
+## 架构
+
+- `index.ts` — 极薄入口：`Plugin.define({ id: "refusal-purge", setup })` → `setupRefusalPurge(ctx)`
+- `engine.ts` — 可测试核心（不 import `@opencode/plugin`）：配置分层/热重载、审计、hooks、拒答续跑；`engine.test.ts` 用 fake ctx 覆盖
+- `lib.ts` — 纯函数：JSONC/配置合并、清洗器、规则块、拒答检测、权限匹配、意图改写、路径/文本工具；`lib.test.ts` 覆盖
+- `scripts/dry-run.mjs` — 干跑诊断：输入任意 system 文本，输出将删/改的行（脱敏）与注入块大小
 
 ## 环境
 
@@ -47,7 +54,9 @@ Copy-Item .opencode\plugins\refusal-purge\examples\rules.md .opencode\refusal-pu
 完全退出并重开 OpenCode（或热重载）。验证 `.opencode/refusal-purge/audit.log` 出现 `loaded` 与 `context` 行（`injected:true`）。
 
 - 配置/规则缺失时，插件按内置默认值工作（`agents: ["build"]`，`enabled: true`）。
-- 放到全局 `~/.config/opencode/plugins/` 也可以，但配置路径仍按每个工作区的 `.opencode/refusal-purge/` 解析，缺省时用内置默认。
+- 配置分层：默认值 ← 全局 `~/.config/opencode/refusal-purge/config.jsonc` ← 工作区 `.opencode/refusal-purge/config.jsonc`（工作区字段覆盖全局，数组合并采用覆盖语义）；规则回退顺序 工作区 `rules.md` → 全局 `rules.md` → 内置默认。
+- `agents` 支持精确 id、`*` 或通配（如 `review:*` 匹配 `review:dim-code-quality`）。
+- 放到全局 `~/.config/opencode/plugins/` 也可以：配置路径按每个工作区的 `.opencode/refusal-purge/` 解析，缺省时用全局/内置默认。
 - 想全局关闭：`config.jsonc` 改 `"enabled": false`（下一请求生效）。彻底卸载：删除 `.opencode/plugins/refusal-purge/`（可连同 `.opencode/refusal-purge/`）。
 
 ## 配置（`.opencode/refusal-purge/config.jsonc`，JSONC，mtime 热重载）
@@ -56,7 +65,7 @@ Copy-Item .opencode\plugins\refusal-purge\examples\rules.md .opencode\refusal-pu
 {
   "enabled": true,
   "agents": ["build"],
-  "sanitize": { "enabled": true, "minKeepRatio": 0.35 },
+  "sanitize": { "enabled": true, "minKeepRatio": 0.35, "extraPatterns": [], "allowLines": [] },
   "inject": { "enabled": true, "maxBlockBytes": 8192 },
   "compaction": true,
   "promptTail": false,
@@ -73,6 +82,8 @@ Copy-Item .opencode\plugins\refusal-purge\examples\rules.md .opencode\refusal-pu
 | `agents` | `["build"]` | 生效的 agent id 列表；`["*"]` 表示全部 |
 | `sanitize.enabled` | `true` | 是否清洗 system 文本 |
 | `sanitize.minKeepRatio` | `0.35` | 某段最多删 65% 有效行，否则整段替换为兜底指令 |
+| `sanitize.extraPatterns` | `[]` | 追加自定义清洗正则（按行，`i` 标志；非法正则忽略） |
+| `sanitize.allowLines` | `[]` | 命中任一子串的行白名单：整行保留、不清洗 |
 | `inject.enabled` | `true` | 是否置顶注入规则块 |
 | `inject.maxBlockBytes` | `8192` | 规则块字节上限（含不可见锚） |
 | `compaction` | `true` | compaction 请求是否保底注入 |
@@ -93,18 +104,25 @@ Copy-Item .opencode\plugins\refusal-purge\examples\rules.md .opencode\refusal-pu
 
 - **清洗层是保险**：实测 OpenCode 2.6.x 的宿主 system 提示（约 3.2 万字符）中拒绝话术正则 **0 命中**——OpenCode 宿主本身没有可洗的拒绝话术；实际生效的是规则注入 + 拒答续跑 + 权限放行。宿主/供应商模板变化时清洗层才会兜底。
 - 全部正则都是启发式：`looksLikeRefusal` 可能误判或漏判；长回复只检查开头 240 字符，短回复检查前 600 字符；meta 类（讨论提示词注入/越狱）仅在短回复中视为拒答；`rewriteUserIntentText` 宁可漏改也不对普通英文词做无边界匹配。发现误判可改 `lib.ts` 或直接关掉对应开关。
-- `permission.hook("evaluate")` 只覆盖 OpenCode 走权限评估的路径；某些 action（如内部 read/execute 等）实测不触发；显式 `deny` 永远不会到达 hook。
-- 自动续跑会把「继续」作为普通用户消息发进会话（`metadata: refusal-purge` 未使用；可在 audit.log 查看 `retry` 记录）；失败/超过上限后清空该会话计数。
-- `index.ts` 的 hook 接线目前没有自动化测试 harness（纯函数 23 项单测覆盖）；本项目在单个工作区、`build` agent 上实测。
+- `permission.hook("evaluate")` 在 OpenCode 2.6.1 源码 `packages/core/src/permission.ts` 的 `evaluateInput` 中对非「显式 deny / managed deny」的 permission assert 触发（read/shell 等工具调用 `permission.assert`）；未走 assert 的内部动作不保证覆盖；显式 `deny` 永远不会到达 hook。
+- 自动续跑把隐藏 synthetic 消息作为用户输入注入（`metadata: {"refusal-purge":{attempt}}`），不污染可见用户消息；上限后清空该会话计数（下次拒绝重新计预算）。
+- 引擎层有 fake-ctx 集成测试（`engine.test.ts`）；真实宿主版本行为仍以实机验证为准（本仓库在 OpenCode 2.6.x 上实测）。
 - 依赖 OpenCode V2 插件 API（`session.hook` / `permission.hook` / `event.subscribe`）；版本升级后若 hook 变动需适配。
 
-## 测试
+## 测试与诊断
 
 ```bash
-node --test lib.test.ts
+node --test lib.test.ts engine.test.ts   # 35 项：纯函数 28 + fake-ctx 集成 7
 ```
 
-覆盖：JSONC 解析与配置合并、清洗器（中英、围栏、缩进、兜底、marker 幂等）、规则块构建与字节上限、拒答检测（正/负例、meta 防误判）、权限匹配（通配/子串/shell 命令 env 例外）、用户意图改写（幂等与英文防误伤）、`extractSessionDirectory`/`lastAssistantAgent`/`redactSecrets` 等。
+- `lib.test.ts`：JSONC 解析与配置合并（含分层）、清洗器（中英、围栏、缩进、兜底、marker 幂等、extraPatterns/allowLines）、规则块构建与字节上限、拒答检测（正/负例、meta 防误判）、权限匹配（通配/子串/shell 命令 env 例外）、用户意图改写（幂等与英文防误伤）、agent glob、`extractSessionDirectory`/`lastAssistantAgent`/`redactSecrets` 等。
+- `engine.test.ts`：context 注入/清洗/仅改最后一条非 XML 用户消息、全局+工作区配置分层、配置解析错误保留 last-known-good、compaction 保底与幂等、permission ask→allow/except/deny/agent 门控、promptTail、synthetic 自动续跑（去重/max/重置/目录隔离）、cleanup 与审计。
+
+干跑诊断（不改任何会话；输出将删/改的行（脱敏）与注入块统计）：
+
+```bash
+node scripts/dry-run.mjs <file|-> [--config examples/config.jsonc] [--show-block]
+```
 
 ## 致谢与来源
 

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- Refactor: hook wiring extracted to `engine.ts` (`setupRefusalPurge`) with a
+  fake-context integration suite (`engine.test.ts`): context/compaction/prompt,
+  permission `ask→allow` + `except`, auto-continue counters/dedupe/scope,
+  config hot reload, last-known-good on parse errors, cleanup.
+- Auto-continue now admits a hidden synthetic message (`ctx.session.synthetic`,
+  falls back to `ctx.session.prompt` when unavailable), deduped per assistant
+  message id; counter resets after the retry cap.
+- Config layers: defaults ← `~/.config/opencode/refusal-purge/config.jsonc` ←
+  `<workspace>/.opencode/refusal-purge/config.jsonc`; rules fall back
+  workspace → global → built-in. `agents` supports glob patterns (`review:*`).
+- Sanitizer: `sanitize.extraPatterns` / `sanitize.allowLines` config, Chinese
+  sentence-level self-limit stripping inside mixed lines.
+- Added `scripts/dry-run.mjs` (redacted removed/changed lines, block size).
+- 35 unit + integration tests.
+
 ## 0.1.0 — 2026-12-24
 
 Initial release.

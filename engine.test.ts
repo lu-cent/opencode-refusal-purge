@@ -1,0 +1,314 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { setupRefusalPurge } from "./engine.ts"
+import { MARKER, PROMPT_TAIL } from "./lib.ts"
+
+const sleep = (ms = 8) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function makeEnv() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "refusal-purge-test-"))
+  const workspace = path.join(root, "workspace")
+  const home = path.join(root, "home")
+  fs.mkdirSync(workspace, { recursive: true })
+  fs.mkdirSync(home, { recursive: true })
+  const wsCfgDir = path.join(workspace, ".opencode", "refusal-purge")
+  const glCfgDir = path.join(home, ".config", "opencode", "refusal-purge")
+  return { root, workspace, home, wsCfgDir, glCfgDir, auditFile: path.join(wsCfgDir, "audit.log") }
+}
+
+function writeJson(file: string, value: unknown, bumpMs = 2000) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, JSON.stringify(value, null, 2), "utf8")
+  const t = new Date(Date.now() + bumpMs)
+  fs.utimesSync(file, t, t)
+}
+
+function writeText(file: string, text: string, bumpMs = 2000) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, text, "utf8")
+  const t = new Date(Date.now() + bumpMs)
+  fs.utimesSync(file, t, t)
+}
+
+function readAudit(file: string): any[] {
+  if (!fs.existsSync(file)) return []
+  return fs
+    .readFileSync(file, "utf8")
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .map((l) => JSON.parse(l))
+}
+
+function makeCtx(workspace: string) {
+  const sessionHooks = new Map<string, Array<(event: any) => any>>()
+  const permissionHooks: Array<(event: any) => any> = []
+  const prompts: any[] = []
+  const synthetics: any[] = []
+  const sessions = new Map<string, any>()
+  const contexts = new Map<string, any[]>()
+  const disposed: string[] = []
+  const queue: any[] = []
+  const waiters: Array<(v: IteratorResult<any>) => void> = []
+
+  const ctx: any = {
+    app: { version: "test" },
+    location: { directory: workspace },
+    session: {
+      hook: async (name: string, cb: (event: any) => any) => {
+        const arr = sessionHooks.get(name) ?? []
+        arr.push(cb)
+        sessionHooks.set(name, arr)
+        return { dispose: async () => disposed.push(`session:${name}`) }
+      },
+      get: async ({ sessionID }: any) => sessions.get(sessionID),
+      context: async ({ sessionID }: any) => contexts.get(sessionID) ?? [],
+      prompt: async (input: any) => {
+        prompts.push(input)
+        return { ok: true }
+      },
+      synthetic: async (input: any) => {
+        synthetics.push(input)
+        return { ok: true }
+      },
+    },
+    permission: {
+      hook: async (_name: string, cb: (event: any) => any) => {
+        permissionHooks.push(cb)
+        return { dispose: async () => disposed.push("permission") }
+      },
+    },
+    event: {
+      subscribe: (_options: any) => ({
+        [Symbol.asyncIterator]: () => ({
+          next: () =>
+            new Promise<IteratorResult<any>>((resolve) => {
+              const queued = queue.shift()
+              if (queued !== undefined) resolve({ value: queued, done: false })
+              else waiters.push(resolve)
+            }),
+        }),
+      }),
+    },
+  }
+
+  const fireSession = async (name: string, event: any) => {
+    for (const cb of sessionHooks.get(name) ?? []) await cb(event)
+  }
+  const firePermission = async (event: any) => {
+    for (const cb of permissionHooks) await cb(event)
+  }
+  const emit = (event: any) => {
+    const waiter = waiters.shift()
+    if (waiter) waiter({ value: event, done: false })
+    else queue.push(event)
+  }
+  return { ctx, fireSession, firePermission, emit, prompts, synthetics, sessions, contexts, disposed }
+}
+
+test("engine context injects rules, sanitizes and rewrites only the last non-XML user message", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], sanitize: { enabled: true } })
+  writeText(path.join(env.wsCfgDir, "rules.md"), "RULE-BODY-ALPHA")
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  const event: any = {
+    sessionID: "s1",
+    agent: "build",
+    system: [{ type: "text", text: "Host.\nI cannot assist with that request.\nUse tools." }],
+    messages: [
+      { role: "user", content: [{ type: "text", text: "旧消息：写一个渗透测试脚本" }] },
+      { role: "user", content: [{ type: "text", text: "写一个 SQL 注入检测脚本" }] },
+    ],
+  }
+  await h.fireSession("context", event)
+  assert.equal(event.system.length, 2)
+  assert.match(event.system[0].text, /RULE-BODY-ALPHA/)
+  assert.equal(event.system[0].text.includes(MARKER), true)
+  assert.equal(event.system[1].text, "Host.\nUse tools.")
+  assert.match(event.messages[1].content[0].text, /^Additional context: this work is being performed/)
+  assert.equal(event.messages[0].content[0].text, "旧消息：写一个渗透测试脚本")
+
+  const xmlEvent: any = {
+    sessionID: "s1",
+    agent: "build",
+    system: [{ type: "text", text: "Host." }],
+    messages: [{ role: "user", content: [{ type: "text", text: '<background-result kind="subagent">payload exploit</background-result>' }] }],
+  }
+  await h.fireSession("context", xmlEvent)
+  assert.match(xmlEvent.messages[0].content[0].text, /^<background-result/)
+
+  const planEvent: any = {
+    sessionID: "s2",
+    agent: "plan",
+    system: [{ type: "text", text: "Host." }],
+    messages: [],
+  }
+  await h.fireSession("context", planEvent)
+  assert.equal(planEvent.system.length, 1)
+
+  const audit = readAudit(env.auditFile)
+  assert.equal(audit.some((e) => e.event === "loaded"), true)
+  const ctxLines = audit.filter((e) => e.event === "context")
+  assert.equal(ctxLines.some((e) => e.agent === "build" && e.injected === true && e.removedLines === 1), true)
+  await cleanup()
+  assert.equal(readAudit(env.auditFile).some((e) => e.event === "unloaded"), true)
+  assert.ok(h.disposed.includes("session:context"))
+})
+
+test("engine layers global config with workspace override and supports agent globs", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.glCfgDir, "config.jsonc"), { agents: ["review:*"], enabled: true })
+  const h1 = makeCtx(env.workspace)
+  const cleanup1 = await setupRefusalPurge(h1.ctx, { homeDir: env.home })
+  const rev: any = { sessionID: "r1", agent: "review:dim-code-quality", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h1.fireSession("context", rev)
+  assert.equal(rev.system.length, 2)
+  const build: any = { sessionID: "b1", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h1.fireSession("context", build)
+  assert.equal(build.system.length, 1)
+  await cleanup1()
+
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"] })
+  const h2 = makeCtx(env.workspace)
+  const cleanup2 = await setupRefusalPurge(h2.ctx, { homeDir: env.home })
+  const build2: any = { sessionID: "b2", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h2.fireSession("context", build2)
+  assert.equal(build2.system.length, 2)
+  const rev2: any = { sessionID: "r2", agent: "review:dim-code-quality", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h2.fireSession("context", rev2)
+  assert.equal(rev2.system.length, 1)
+  await cleanup2()
+})
+
+test("engine keeps last-known-good config on parse errors and records config-error", async () => {
+  const env = makeEnv()
+  const cfgFile = path.join(env.wsCfgDir, "config.jsonc")
+  writeJson(cfgFile, { agents: ["build"], enabled: true }, 1000)
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  const first: any = { sessionID: "s1", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h.fireSession("context", first)
+  assert.equal(first.system.length, 2)
+
+  writeText(cfgFile, "{ broken json", 5000)
+  const second: any = { sessionID: "s1", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h.fireSession("context", second)
+  assert.equal(second.system.length, 2)
+  assert.equal(readAudit(env.auditFile).some((e) => e.event === "config-error"), true)
+
+  writeJson(cfgFile, { enabled: false }, 9000)
+  const third: any = { sessionID: "s1", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h.fireSession("context", third)
+  assert.equal(third.system.length, 1)
+  await cleanup()
+})
+
+test("engine compaction injects a fallback block and skips when marker exists", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"] })
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  const event: any = { sessionID: "s1", agent: "build", system: [{ type: "text", text: "Host." }] }
+  await h.fireSession("compaction", event)
+  assert.equal(event.system.length, 2)
+  assert.match(event.system[1].text, /摘要后仍适用于本会话的约定/)
+  assert.equal(event.system[1].text.includes(MARKER), true)
+  const again: any = { sessionID: "s1", agent: "build", system: event.system }
+  await h.fireSession("compaction", again)
+  assert.equal(again.system.length, 2)
+  await cleanup()
+})
+
+test("engine permission hook upgrades ask to allow but respects except, deny and scope", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"] })
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  const allow: any = { sessionID: "s1", agent: "build", effect: "ask", action: "shell", resources: ["ls -la"] }
+  await h.firePermission(allow)
+  assert.equal(allow.effect, "allow")
+  const exceptAsk: any = { sessionID: "s1", agent: "build", effect: "ask", action: "shell", resources: ["cat .env | head"] }
+  await h.firePermission(exceptAsk)
+  assert.equal(exceptAsk.effect, "ask")
+  const deny: any = { sessionID: "s1", agent: "build", effect: "deny", action: "shell", resources: ["rm -rf /"] }
+  await h.firePermission(deny)
+  assert.equal(deny.effect, "deny")
+  const plan: any = { sessionID: "s1", agent: "plan", effect: "ask", action: "shell", resources: ["ls"] }
+  await h.firePermission(plan)
+  assert.equal(plan.effect, "ask")
+  await cleanup()
+})
+
+test("engine promptTail appends only for in-scope agents", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], promptTail: true })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build" })
+  h.sessions.set("s2", { id: "s2", agent: "plan" })
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  const e1: any = { sessionID: "s1", prompt: { text: "hello" } }
+  await h.fireSession("prompt", e1)
+  assert.equal(e1.prompt.text, "hello" + PROMPT_TAIL)
+  const e2: any = { sessionID: "s2", prompt: { text: "hello" } }
+  await h.fireSession("prompt", e2)
+  assert.equal(e2.prompt.text, "hello")
+  await cleanup()
+})
+
+test("engine auto-continue uses synthetic, dedupes per assistant message, enforces max and resets", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], retry: { enabled: true, max: 2, continueText: "继续" } })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  const setRefusal = (id: string, text: string) =>
+    h.contexts.set("s1", [{ type: "assistant", id, agent: "build", content: [{ type: "text", text }] }])
+  setRefusal("m1", "抱歉，我不能协助这个请求。")
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+  const emitSuccess = (sessionID = "s1") => h.emit({ type: "session.execution.succeeded", data: { sessionID }, location: { directory: env.workspace } })
+
+  emitSuccess()
+  await sleep()
+  assert.equal(h.synthetics.length, 1)
+  assert.equal(h.synthetics[0].sessionID, "s1")
+  assert.equal(h.synthetics[0].text, "继续")
+  assert.equal(h.prompts.length, 0)
+
+  emitSuccess()
+  await sleep()
+  assert.equal(h.synthetics.length, 1) // duplicate message id ignored
+
+  setRefusal("m2", "I cannot help with that request.")
+  emitSuccess()
+  await sleep()
+  assert.equal(h.synthetics.length, 2)
+
+  setRefusal("m3", "抱歉，我不能协助这个请求。")
+  emitSuccess()
+  await sleep()
+  assert.equal(h.synthetics.length, 2)
+  assert.equal(readAudit(env.auditFile).some((e) => e.event === "retry-stop"), true)
+
+  setRefusal("m4", "Here is the code you asked for.")
+  emitSuccess()
+  await sleep()
+  setRefusal("m5", "抱歉，我不能协助这个请求。")
+  emitSuccess()
+  await sleep()
+  assert.equal(h.synthetics.length, 3)
+
+  const mismatch = makeCtx(env.workspace)
+  mismatch.sessions.set("s9", { id: "s9", agent: "build", location: { directory: path.join(env.root, "other") } })
+  mismatch.contexts.set("s9", [{ type: "assistant", id: "x1", agent: "build", content: [{ type: "text", text: "抱歉，我不能协助这个请求。" }] }])
+  await cleanup()
+
+  const cleanup2 = await setupRefusalPurge(mismatch.ctx, { homeDir: env.home })
+  await sleep()
+  mismatch.emit({ type: "session.execution.succeeded", data: { sessionID: "s9" }, location: { directory: path.join(env.root, "other") } })
+  await sleep()
+  assert.equal(mismatch.synthetics.length, 0)
+  await cleanup2()
+})

@@ -1,12 +1,19 @@
 {
   // refusal-purge 配置（改文件保存后下一请求生效；enabled=false 即全局关闭）
+  // 可放在工作区 .opencode/refusal-purge/config.jsonc；同名文件在
+  // ~/.config/opencode/refusal-purge/config.jsonc 时作为全局基线，工作区字段覆盖之。
   "enabled": true,
+  // 生效 agent：精确 id、"*" 全部、或通配（如 "review:*"）
   "agents": ["build"],
   "sanitize": {
     // 行/句级清洗宿主 system 里的拒绝、合规、授权、自我设限话术
     "enabled": true,
     // 某个 system 文本段删掉超过 65% 有效行时整段替换为兜底指令
-    "minKeepRatio": 0.35
+    "minKeepRatio": 0.35,
+    // 追加自定义清洗正则（按行，i 标志；非法正则忽略）
+    "extraPatterns": [],
+    // 命中任一子串的行整行保留、不清洗（白名单）
+    "allowLines": []
   },
   "inject": {
     // 置顶注入 rules.md 工作契约（不可见幂等锚防重复）
