@@ -1,0 +1,58 @@
+name: Bug report
+description: Report a bug or unexpected behavior in opencode-refusal-purge
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please redact prompts, API keys, tokens and personal paths before posting. Do not paste secrets or private repository contents.
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: OpenCode CLI version, runtime/app version, plugin version, OS, Node version
+      placeholder: "opencode 2.6.1, runtime 2.6.7, plugin 0.3.0, Windows 11, Node 24"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - context injection / presets / boost
+        - sanitizer
+        - retry / refusal detection / model fallback
+        - permission relax
+        - audit / status / dry-run / matrix script
+        - install / npm / config layering
+        - other
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant config/rules excerpt (redacted)
+      description: config.jsonc, preset match, rules/boost file names; remove secrets and private paths
+      render: jsonc
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Expected vs actual; include redacted audit.log lines if relevant
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: "1. ...\n2. ...\n3. ..."
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues first
+        - label: I redacted secrets, prompts and personal paths
+        - label: I understand provider-side safety/refusals cannot be overridden by this plugin
