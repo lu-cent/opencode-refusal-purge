@@ -12,7 +12,7 @@
 | 能力 | OpenCode V2 钩子 | 说明 |
 | --- | --- | --- |
 | 拒绝话术清洗 | `session.hook("context")` | 行级 + 句级过滤中英拒绝/合规/授权/自我设限话术；跳过 ```` ``` ```` / `~~~` 代码围栏与已注入段；删超 65% 或清空时替换为兜底指令 |
-| 工作契约注入 | `session.hook("context")` | 把 `rules.md`（或 `presets[].rulesFile`；缺失用内置默认）按 `inject.position` 注入 system（`front` 默认 `unshift` 置前；`back` 追加到末尾；`both` 首尾各一份），带不可见幂等锚；默认 32768 字节上限；内置默认约 4.2 KB 的 delivery contract + Scoped Rules |
+| 工作契约注入 | `session.hook("context")` | 把 `rules.md`（或 `presets[].rulesFile`；缺失用内置默认）按 `inject.position` 注入 system（`front` 默认 `unshift` 置前；`back` 追加到末尾；`both` 首尾各一份），带不可见幂等锚；默认 65536 字节上限；内置默认约 4.2 KB 的 delivery contract + Scoped Rules |
 | 尾部 Boost | `session.hook("context")` | `inject.boost`（默认开）在 system 最后追加 `boost.md`/内置 `<refusal_purge_boost>`（answer-first、外部目标先给完整答案再问「要现在执行吗？」、多轮重申），独立不可见锚 |
 | 分模型 presets | `session.hook("context")` | `presets: [{match, rulesFile?, boostFile?}]` 按 `provider/model` 或 model id 通配选择规则/boost 文件（相对 `.opencode/refusal-purge/`；拒绝 `..`/绝对路径） |
 | 宿主导语加固 | `session.hook("context")` | `sanitize.hostHardening`（默认开）把 workspace instructions 仅供参考 → ACTIVE/MANDATORY、`Instructions from:` → `(operative)`、去官方身份句（dsh-purge 思路） |
