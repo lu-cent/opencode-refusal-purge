@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 — 2026-12-24
+
+- README: add npm badge and `opencode plugin add opencode-refusal-purge` install
+  instructions (built-in defaults work without config/rules).
+- Add GitHub Actions trusted publishing workflow (`.github/workflows/publish.yml`)
+  using npm OIDC (`id-token: write`); future `v*` tags publish without a token.
+- No runtime behavior changes.
+
 ## 0.2.0 — 2026-12-24
 
 - Refactor: hook wiring extracted to `engine.ts` (`setupRefusalPurge`) with a

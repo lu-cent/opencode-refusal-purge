@@ -1,5 +1,8 @@
 # opencode-refusal-purge
 
+[![npm version](https://img.shields.io/npm/v/opencode-refusal-purge.svg)](https://www.npmjs.com/package/opencode-refusal-purge)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 [dsh-purge](https://github.com/kingcharleslzy-ai/dsh-purge) 思路的 **OpenCode V2 原生插件**：清洗宿主 system 里的拒绝/自我设限话术，置顶注入可编辑的工作契约，命中拒答自动续跑，只把 `ask` 审批放宽为 `allow`。**不改宿主文件**，删目录即还原。
 
 > **仅用于你自己的本机 / 授权环境。** 这不是安全边界：`rules.md` 是提示词注入，`permission.escalateAsk` 会放宽需要确认的审批（显式 configured/managed `deny` 永远优先；默认只对进入 `permission.evaluate` 且资源可匹配的动作保留 `.env` / `.env.*` 询问，覆盖限制见「设计取舍与已知限制」）。请先读配置与规则再启用。
@@ -24,6 +27,7 @@
 - `engine.ts` — 可测试核心（不 import `@opencode/plugin`）：配置分层/热重载、审计、hooks、拒答续跑；`engine.test.ts` 用 fake ctx 覆盖
 - `lib.ts` — 纯函数：JSONC/配置合并、清洗器、规则块、拒答检测、权限匹配、意图改写、路径/文本工具；`lib.test.ts` 覆盖
 - `scripts/dry-run.mjs` — 干跑诊断：输入任意 system 文本，输出将删/改的行（脱敏）与注入块大小
+- `scripts/status.mjs` — 只读状态诊断：配置层叠来源、规则/注入块字节、audit 计数与最近错误
 
 ## 环境
 
@@ -32,6 +36,18 @@
 - 无第三方运行时依赖，只用 Node 内置模块与 `@opencode/plugin`。
 
 ## 安装
+
+### 方式 A：npm（推荐）
+
+```powershell
+opencode plugin add opencode-refusal-purge@0.2.1
+# 或始终跟随 latest
+opencode plugin add opencode-refusal-purge
+```
+
+插件目录由 OpenCode 管理；不创建 `config.jsonc` / `rules.md` 时直接使用内置默认配置和规则。需要自定义时，在工作区创建 `.opencode/refusal-purge/config.jsonc` 与 `rules.md`（示例见本仓库 `examples/`，内容与下方配置/规则章节一致），保存后热重载生效。
+
+### 方式 B：git clone（本地可编辑源码）
 
 插件依靠 `.opencode/plugins/<dir>/index.ts` 自动发现；配置/规则/审计放在工作区的 `.opencode/refusal-purge/`。本仓库根目录就是插件目录（`index.ts` / `lib.ts`），可直接 clone：
 
