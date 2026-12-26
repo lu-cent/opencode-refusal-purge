@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-26
 
 ### Added
 
@@ -163,7 +163,7 @@
   tests). `scripts/status.test.mjs` `runStatus` keeps its hermetic
   `USERPROFILE/HOME` (a real global `~/.config/opencode/refusal-purge` would
   otherwise flip `boost.source` from `builtin` to `global`).
-- `package.json` `files` adds `core`, `runtime`; version stays 0.3.1;
+- `package.json` `files` adds `core`, `runtime`; version bumps to 0.4.0;
   `scripts.bench`/`scripts.status`/`scripts.typecheck` present.
 - README/README.en/CHANGELOG/DSH-PARITY updated for the new module map, features,
   tests, typecheck and performance; docs fact-check pass aligned README structure
@@ -173,6 +173,11 @@
 
 ### Fixed
 
+- CI test fix: the symlink guard test in `runtime/audit-hardening.test.ts` now
+  asserts with `fs.lstatSync` (was `fs.statSync`, which follows symlinks so
+  `isSymbolicLink()` was always false). The test is skipped on Windows without
+  symlink privileges, so only the Linux CI run caught it; the writer behaviour
+  itself was already correct (victim file untouched).
 - Tool guard no longer skips values >2000 chars (fail-open); oversized paths are
   scanned via leading/trailing windows.
 - Permission `*.env` no longer false-positives on `foo.env.bak`; glob matching is

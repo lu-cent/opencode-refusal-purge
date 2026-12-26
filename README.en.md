@@ -9,7 +9,19 @@
 
 An **OpenCode V2 plugin** inspired by [dsh-purge](https://github.com/kingcharleslzy-ai/dsh-purge): sanitize refusal/self-limiting rhetoric in the host system prompt, inject an editable work contract (optionally with a boost tail), detect and auto-continue on refusals, and relax ask-only permissions to allow. **No host patching** — delete the plugin folder to revert.
 
+**Status**: 177 tests · strict typecheck · bench budgets · OpenCode V2 only (tested 2.6.1 / 2.6.7) · npm may lag behind `main` (see CHANGELOG for the latest changes)
+
 > **For your own local / authorized environments.** This is not a security boundary: `rules.md` is prompt injection, and `permission.escalateAsk` relaxes confirmation prompts (explicit configured/managed `deny` always wins; by default `.env` / `.env.*` remain ask-only when the action reaches `permission.evaluate` and its resource matches, and the `tool.execute.before` `permission.guard` blocks obvious reads/writes/shell references to protected paths — heuristic, not a sandbox; `.env.example` templates are allowed by default — see known limitations below). Read the config and rules before enabling.
+
+## Relation to other dsh-purge ports
+
+This is not a code fork of dsh-purge; it is a rewrite on the native OpenCode V2 plugin API. Other ports around (snapshot 2026-12-26; check their repos for details):
+
+- **oc-purge** ([6zev/oc-purge](https://github.com/6zev/oc-purge), npm `oc-purge`): earlier port, supports OpenCode 2.2.0 and V1 1.19.x; includes refusal detection and auto-retry.
+- **opencode-purge** ([ZXEB/opencode-purge](https://github.com/ZXEB/opencode-purge)): OpenCode V2, installed via git clone; ships a desktop side panel and per-model-family boosts.
+- [ADeRoy/opencode-purge](https://github.com/ADeRoy/opencode-purge) and others are earlier ports.
+
+What this one adds: V2-only (tested 2.6.1 / 2.6.7); installable via `opencode plugin add opencode-refusal-purge`; 177 tests + strict typecheck + bench budgets; `.env` tool guard (`tool.execute.before`, heuristic) + escalating refusal retry chain + `experimental.model.resolve` fallback + per-model presets/`variant`; `import-dsh-preset` imports a local dsh-purge default prompt.
 
 ## Features
 
@@ -73,7 +85,7 @@ Run `npm run bench` or `node scripts/bench.mjs --check` (default `--runs 5`: one
 
 ```powershell
 opencode plugin add opencode-refusal-purge
-# or pin: opencode plugin add opencode-refusal-purge@0.3.1
+# or pin: opencode plugin add opencode-refusal-purge@0.4.0
 ```
 
 The plugin directory is managed by OpenCode; if you don't create `config.jsonc` / `rules.md`, built-in defaults are used. For customization, create `.opencode/refusal-purge/config.jsonc` and `rules.md` in your workspace (see `examples/` in this repo; examples match the config/rules sections below); changes hot-reload.

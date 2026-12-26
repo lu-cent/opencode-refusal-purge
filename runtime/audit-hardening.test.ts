@@ -201,7 +201,7 @@ test("audit writer refuses to follow a symlinked audit.log", (t) => {
   assert.doesNotThrow(() => writer.write("again"))
   writer.close()
   assert.equal(fs.readFileSync(victim, "utf8"), "original\n")
-  assert.equal(fs.statSync(file).isSymbolicLink(), true)
+  assert.equal(fs.lstatSync(file).isSymbolicLink(), true)
   fs.rmSync(root, { recursive: true, force: true })
 })
 

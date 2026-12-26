@@ -9,7 +9,19 @@
 
 [dsh-purge](https://github.com/kingcharleslzy-ai/dsh-purge) 思路的 **OpenCode V2 原生插件**：清洗宿主 system 里的拒绝/自我设限话术，置顶注入可编辑的工作契约，命中拒答自动续跑，只把 `ask` 审批放宽为 `allow`。**不改宿主文件**，删目录即还原。
 
+**状态**：177 项测试 · strict typecheck · bench 预算 · OpenCode V2 only（实测 2.6.1 / 2.6.7）· npm 上的版本可能落后于 `main`（最新变更见 CHANGELOG）
+
 > **仅用于你自己的本机 / 授权环境。** 这不是安全边界：`rules.md` 是提示词注入，`permission.escalateAsk` 会放宽需要确认的审批（显式 configured/managed `deny` 永远优先；默认对进入 `permission.evaluate` 且资源可匹配的动作保留 `.env` / `.env.*` 询问，并由 `tool.execute.before` 的 `permission.guard` 在工具执行前阻断明显的受保护路径读写/shell 引用——启发式、非沙箱，`.env.example` 等模板默认放行；覆盖限制见「设计取舍与已知限制」）。请先读配置与规则再启用。
+
+## 与其它 dsh-purge 移植版
+
+本插件不是 dsh-purge 的代码 fork，而是用 OpenCode V2 原生插件 API 重写的实现。同期移植版（2026-12-26 快照，细节以各自仓库为准）：
+
+- **oc-purge**（[6zev/oc-purge](https://github.com/6zev/oc-purge)，npm `oc-purge`）：更早的移植，兼容 OpenCode 2.2.0 与 V1 1.19.x；带拒绝检测与自动重试。
+- **opencode-purge**（[ZXEB/opencode-purge](https://github.com/ZXEB/opencode-purge)）：OpenCode V2，git clone 安装；带桌面侧栏面板与多模型族补强。
+- 另有 [ADeRoy/opencode-purge](https://github.com/ADeRoy/opencode-purge) 等早期移植。
+
+opencode-refusal-purge 的差别：只做 V2（实测 2.6.1 / 2.6.7）；`opencode plugin add opencode-refusal-purge` 可装；177 项测试 + strict typecheck + bench 预算；`.env` 工具守卫（`tool.execute.before`，启发式）+ 拒答续跑升级链 + `experimental.model.resolve` fallback + per-model preset/`variant`；`import-dsh-preset` 可从本地 dsh-purge 包导入默认 prompt。
 
 ## 功能
 
@@ -73,7 +85,7 @@
 
 ```powershell
 opencode plugin add opencode-refusal-purge
-# 或固定版本：opencode plugin add opencode-refusal-purge@0.3.1
+# 或固定版本：opencode plugin add opencode-refusal-purge@0.4.0
 ```
 
 插件目录由 OpenCode 管理；不创建 `config.jsonc` / `rules.md` 时直接使用内置默认配置和规则。需要自定义时，在工作区创建 `.opencode/refusal-purge/config.jsonc` 与 `rules.md`（示例见本仓库 `examples/`，内容与下方配置/规则章节一致），保存后热重载生效。

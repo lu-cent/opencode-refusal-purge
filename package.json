@@ -1,6 +1,6 @@
 {
   "name": "opencode-refusal-purge",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "OpenCode V2 plugin: editable work-contract + boost injection, per-model presets/variant, refusal retry chain + fallback, ask-to-allow permissions with a protective tool guard, diagnostics/audit. Workspace/agent scoped, no host patching.",
   "license": "MIT",
   "type": "module",
