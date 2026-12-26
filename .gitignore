@@ -5,3 +5,5 @@ audit.log*
 .DS_Store
 Thumbs.db
 *.bak
+*.tgz
+*.tmp-*

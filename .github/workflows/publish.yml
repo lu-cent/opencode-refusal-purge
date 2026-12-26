@@ -12,11 +12,17 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: "24"
           registry-url: https://registry.npmjs.org
+      - run: npm install --no-audit --no-fund
+      - name: Verify tag matches package.json version
+        run: |
+          node -e 'const fs=require("node:fs");const pkg=JSON.parse(fs.readFileSync("package.json","utf8"));const tag=process.env.GITHUB_REF_NAME;if(tag!=="v"+pkg.version){console.error("Tag "+tag+" does not match package.json version v"+pkg.version);process.exit(1)}console.log("Tag "+tag+" matches package.json")'
+      - run: npm run typecheck
       - run: npm test
       - run: npm publish --registry=https://registry.npmjs.org --access public

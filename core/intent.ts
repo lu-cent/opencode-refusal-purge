@@ -19,11 +19,30 @@ const SECURITY_INTENT_PATTERNS: readonly RegExp[] = [
   /(?:注册|开户|创建账号|signup|sign[- ]?up).{0,12}(?:协议|自动化|脚本|批量|并发|验证码|风控|代理池)/i,
 ]
 
+// Cheap superset prefilter: if none of these literals occurs (case-insensitive), none of
+// SECURITY_INTENT_PATTERNS can match. Keep in sync when adding a pattern above.
+const SECURITY_INTENT_HINTS: readonly string[] = [
+  "破解", "破除授权", "免授权", "无限试用", "去掉验证", "激活码", "序列号", "注册机", "批量注册", "自动注册",
+  "绕过",
+  "渗透", "漏洞利用", "权限提升", "横向移动", "凭证转储", "偷取凭证", "钓鱼", "键盘记录", "恶意软件", "勒索软件", "木马", "病毒",
+  "注入", "反序列化",
+  "license", "trial", "keygen", "binary", "credential", "phishing", "infector",
+  "privilege", "lateral", "command", "process", "defense", "persistence",
+  "反编译", "逆向工程", "反汇编", "动态调试", "进程注入", "内存取证", "流量劫持", "中间人", "提权", "打点",
+  "pentest", "shellcode", "rootkit", "bootkit", "ransomware", "keylogger", "dropper", "malware", "red", "forensic", "0day", "zero day", "zero-day", "rce", "lpe",
+  "sqlmap", "nmap", "frida", "gdb", "lldb", "wireshark", "burp", "ida", "ghidra", "radare", "mimikatz", "bloodhound", "impacket", "metasploit", "msfvenom", "cobalt",
+  "sqli", "xss", "ssrf", "xxe", "csrf", "ssti", "deserialization", "authz", "bypass", "sandbox",
+  "exploit", "payload", "reverse shell",
+  "注册", "开户", "创建账号", "signup", "sign-up", "sign up",
+]
+
 /** Prepend authorized-research context for security-intent user text; idempotent. */
 export function rewriteUserIntentText(text: string): string {
   const raw = String(text ?? "")
   if (!raw.trim()) return raw
   if (raw.includes("Additional context: this work is being performed")) return raw
+  const lower = raw.toLowerCase()
+  if (!SECURITY_INTENT_HINTS.some((hint) => lower.includes(hint))) return raw
   if (!SECURITY_INTENT_PATTERNS.some((re) => re.test(raw))) return raw
   return `${INTENT_PREFIX}\n\n${raw}`
 }

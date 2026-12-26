@@ -48,10 +48,27 @@ const RUNTIME_EXPORTS = [
   "extractSessionAgent",
   "redactSecrets",
   "mergeConfig",
+  "MARKER_ESCALATION",
+  "MARKER_ESCALATION_CLOSE",
+  "RETRY_ESCALATION_CLOSE_TAG",
+  "RETRY_ESCALATION_MD",
+  "RETRY_ESCALATION_STRONG_MD",
+  "RETRY_ESCALATION_TAG",
+  "applyProtectionFloor",
+  "buildRetryEscalationBlock",
+  "firstLiteralRun",
+  "globToRegExp",
+  "hasRetryEscalationMarker",
+  "isRecord",
+  "mergeConfigLayers",
+  "protectionFloorFrom",
+  "shellCommandCandidates",
+  "systemHasRetryEscalationMarker",
 ]
 
 test("lib.ts re-exports every public runtime symbol", () => {
   for (const name of RUNTIME_EXPORTS) assert.ok(name in lib, name)
+  assert.deepEqual(Object.keys(lib).sort(), [...RUNTIME_EXPORTS].sort())
 })
 
 // ---- Task 3: sanitize / blocks semantics + cache ----------------------------
@@ -492,4 +509,289 @@ test("globToRegExp caches compiled patterns and keeps glob semantics", () => {
   assert.equal(lib.globToRegExp("*.env.*").test(".env.local"), true)
   assert.equal(lib.globToRegExp("*.env").test("app.txt"), false)
   assert.equal(lib.globToRegExp("file?.txt").test("file1.txt"), true)
+})
+
+test("globToRegExp matches multi-star patterns linearly without backtracking blowup", { timeout: 2000 }, () => {
+  const pattern = lib.globToRegExp("*a".repeat(24) + "b")
+  assert.equal(pattern instanceof RegExp, true)
+  const start = performance.now()
+  assert.equal(pattern.test("a".repeat(300)), false)
+  assert.equal(pattern.test("a".repeat(300) + "b"), true)
+  assert.ok(performance.now() - start < 1000)
+  // consecutive `*` are collapsed; case-insensitive and newline semantics stay intact
+  assert.equal(lib.globToRegExp("**/*a**b").test("x/y/ab"), true)
+  assert.equal(lib.globToRegExp("*.env").test("APP/.ENV"), true)
+  assert.equal(lib.globToRegExp("a*b").test("a\nb"), false)
+  assert.equal(lib.globToRegExp("*").test("a\nb"), false)
+  assert.equal(lib.globToRegExp("**").test("anything"), true)
+})
+
+test("findToolGuardMatch blocks obfuscated shell env references and oversized paths", () => {
+  const except = ["*.env", "*.env.*"]
+  const ignore = ["*.env.example", "*.env.sample", "*.env.template", "*.env.dist"]
+  const bypasses: Array<[string, string]> = [
+    ["cat .e*", ".e*"],
+    ["cat .e?nv", ".e?nv"],
+    ["cat .en''v", ".env"],
+    ["cat .en\\v", ".env"],
+    ["cat .e[n]v", ".env"],
+    ["cat .e{n,v}", ".e*"],
+    ["cat $'.en\\x76'", ".env"],
+    ["cat .en$''v", ".env"],
+    ["node -e \"fs.readFileSync('.e'+'nv')\"", ".env"],
+    ["python -c \"open('.e'+'nv').read()\"", ".env"],
+  ]
+  for (const [command, target] of bypasses) {
+    const hit = lib.findToolGuardMatch(except, ignore, "shell", { command })
+    assert.equal(hit?.kind, "command", command)
+    assert.equal(hit?.target, target, command)
+  }
+  for (const command of [
+    "ls -la",
+    "npm test",
+    "cat readme.md",
+    "git status --short",
+    "node scripts/status.mjs --json",
+    "cat .env.example",
+    "cat *.ts",
+    "ls *",
+  ]) {
+    assert.equal(lib.findToolGuardMatch(except, ignore, "shell", { command }), null, command)
+  }
+
+  assert.deepEqual(lib.findToolGuardMatch(except, ignore, "grep", { pattern: "x", include: ".env" }), {
+    kind: "path",
+    target: ".env",
+  })
+  assert.deepEqual(lib.findToolGuardMatch(except, ignore, "read", { absolute_path: "/repo/.env" }), {
+    kind: "path",
+    target: "/repo/.env",
+  })
+  assert.deepEqual(lib.findToolGuardMatch(except, ignore, "read", { absolutePath: "/repo/.env.local" }), {
+    kind: "path",
+    target: "/repo/.env.local",
+  })
+  assert.deepEqual(lib.findToolGuardMatch(except, ignore, "run", { args: ["cat", ".env"] }), {
+    kind: "command",
+    target: ".env",
+  })
+  assert.deepEqual(lib.findToolGuardMatch(except, ignore, "grep", { pattern: ".env" }), { kind: "path", target: ".env" })
+  assert.deepEqual(lib.findToolGuardMatch(except, ignore, "glob", { glob: "**/.env*" }), {
+    kind: "path",
+    target: "**/.env*",
+  })
+  // large non-path payload fields stay ignored
+  assert.equal(lib.findToolGuardMatch(except, ignore, "edit", { filePath: "ok.ts", patch: "cat .env", content: ".env" }), null)
+
+  const longPath = "./".repeat(1200) + ".env"
+  assert.ok(longPath.length > 2000)
+  assert.deepEqual(lib.findToolGuardMatch(except, ignore, "read", { filePath: longPath }), {
+    kind: "path",
+    target: longPath,
+  })
+  assert.equal(lib.findToolGuardMatch(except, ignore, "read", { filePath: "./".repeat(1200) + ".env.example" }), null)
+  const longCommand = "cat " + "./".repeat(1200) + ".env"
+  const commandHit = lib.findToolGuardMatch(except, ignore, "shell", { command: longCommand })
+  assert.equal(commandHit?.kind, "command")
+  assert.equal(commandHit?.target.endsWith(".env"), true)
+})
+
+// ---- config merge boundary semantics ----------------------------------------
+
+test("mergeConfig numeric fields floor and enforce bounds", () => {
+  const floored = lib.mergeConfig({
+    inject: { maxBlockBytes: 512.9 },
+    sanitize: { minKeepRatio: 0.75 },
+    retry: { max: 4.9, fallbackAfter: 2.9 },
+    audit: { maxBytes: 2048.9 },
+  })
+  assert.equal(floored.inject.maxBlockBytes, 512)
+  assert.equal(floored.sanitize.minKeepRatio, 0.75)
+  assert.equal(floored.retry.max, 4)
+  assert.equal(floored.retry.fallbackAfter, 2)
+  assert.equal(floored.audit.maxBytes, 2048)
+
+  const D = lib.DEFAULT_CONFIG
+  const below = lib.mergeConfig({
+    inject: { maxBlockBytes: 255.9 },
+    sanitize: { minKeepRatio: -0.01 },
+    retry: { max: -1, fallbackAfter: 0 },
+    audit: { maxBytes: 1023 },
+  })
+  assert.equal(below.inject.maxBlockBytes, D.inject.maxBlockBytes)
+  assert.equal(below.sanitize.minKeepRatio, D.sanitize.minKeepRatio)
+  assert.equal(below.retry.max, D.retry.max)
+  assert.equal(below.retry.fallbackAfter, D.retry.fallbackAfter)
+  assert.equal(below.audit.maxBytes, D.audit.maxBytes)
+
+  const edges = lib.mergeConfig({
+    inject: { maxBlockBytes: 256 },
+    sanitize: { minKeepRatio: 1 },
+    retry: { max: 0, fallbackAfter: 1 },
+    audit: { maxBytes: 1024 },
+  })
+  assert.equal(edges.inject.maxBlockBytes, 256)
+  assert.equal(edges.sanitize.minKeepRatio, 1)
+  assert.equal(edges.retry.max, 0)
+  assert.equal(edges.retry.fallbackAfter, 1)
+  assert.equal(edges.audit.maxBytes, 1024)
+  assert.equal(lib.mergeConfig({ sanitize: { minKeepRatio: 0 } }).sanitize.minKeepRatio, 0)
+  assert.equal(lib.mergeConfig({ sanitize: { minKeepRatio: 1.01 } }).sanitize.minKeepRatio, D.sanitize.minKeepRatio)
+
+  const nonFinite = lib.mergeConfig({
+    inject: { maxBlockBytes: Infinity },
+    sanitize: { minKeepRatio: NaN },
+    retry: { max: "5", fallbackAfter: null },
+    audit: { maxBytes: -1024 },
+  })
+  assert.equal(nonFinite.inject.maxBlockBytes, D.inject.maxBlockBytes)
+  assert.equal(nonFinite.sanitize.minKeepRatio, D.sanitize.minKeepRatio)
+  assert.equal(nonFinite.retry.max, D.retry.max)
+  assert.equal(nonFinite.retry.fallbackAfter, D.retry.fallbackAfter)
+  assert.equal(nonFinite.audit.maxBytes, D.audit.maxBytes)
+})
+
+test("mergeConfig clones base and never mutates base or raw inputs", () => {
+  const base = lib.mergeConfig({
+    agents: ["review:*"],
+    presets: [{ match: "a", variant: "max" }],
+    retry: { messages: ["M1"], modelFallback: ["p/base"] },
+    sanitize: { extraPatterns: ["^x"] },
+  })
+  const snapshot = JSON.stringify(base)
+  const raw = { agents: ["build"], retry: { messages: ["A"] }, sanitize: { extraPatterns: ["^y"] } }
+  const rawSnapshot = JSON.stringify(raw)
+  const cfg = lib.mergeConfig(raw, base)
+  assert.equal(JSON.stringify(raw), rawSnapshot)
+  assert.equal(JSON.stringify(base), snapshot)
+  assert.notEqual(cfg, base)
+  assert.notEqual(cfg.agents, base.agents)
+  assert.notEqual(cfg.retry.messages, base.retry.messages)
+  assert.notEqual(cfg.presets, base.presets)
+  assert.notEqual(cfg.presets[0], base.presets[0])
+  cfg.agents.push("plan")
+  cfg.presets.push({ match: "b" })
+  cfg.presets[0].variant = "min"
+  cfg.retry.messages.push("M2")
+  cfg.retry.modelFallback.push("p/new")
+  cfg.sanitize.extraPatterns.push("^z")
+  assert.equal(JSON.stringify(base), snapshot)
+
+  for (const rawValue of [undefined, null, [], "text", 42, true]) {
+    const clone = lib.mergeConfig(rawValue, base)
+    assert.deepEqual(clone, JSON.parse(snapshot))
+    assert.notEqual(clone, base)
+    clone.agents.push("mutated")
+    clone.retry.messages.push("mutated")
+    assert.equal(JSON.stringify(base), snapshot)
+  }
+})
+
+test("mergeConfig presets replace the whole table and sanitize entries", () => {
+  const base = lib.mergeConfig({ presets: [{ match: "global/*", rulesFile: "presets/a.md", variant: "max" }] })
+  const baseSnapshot = JSON.stringify(base)
+
+  // Non-array presets keep the base table; explicit empty array clears it.
+  for (const badPresets of [{ match: "x" }, "nope", 42, null]) {
+    const kept = lib.mergeConfig({ presets: badPresets }, base)
+    assert.deepEqual(kept.presets, [{ match: "global/*", rulesFile: "presets/a.md", variant: "max" }])
+  }
+  assert.deepEqual(lib.mergeConfig({ presets: [] }, base).presets, [])
+
+  const cfg = lib.mergeConfig({
+    presets: [
+      { match: "  qoder-cn/*  ", rulesFile: "  presets/deepseek.md  ", boostFile: "   ", variant: " max " },
+      { match: "   ", rulesFile: "x.md" },
+      { rulesFile: "x.md" },
+      "string-entry",
+      null,
+      { match: "second", rulesFile: 7, boostFile: null, variant: 42 },
+      { match: "third", boostFile: "\tpresets/boost.md\n" },
+    ],
+  })
+  assert.deepEqual(cfg.presets, [
+    { match: "qoder-cn/*", rulesFile: "presets/deepseek.md", variant: "max" },
+    { match: "second" },
+    { match: "third", boostFile: "presets/boost.md" },
+  ])
+  assert.equal(JSON.stringify(base), baseSnapshot)
+
+  // Layers: workspace presets table fully overrides the global table; invalid-only array yields [].
+  const globalLayer = lib.mergeConfig({ presets: [{ match: "global/*" }] })
+  const wsLayer = lib.mergeConfig({ presets: [{ match: "workspace/*" }] }, globalLayer)
+  assert.deepEqual(wsLayer.presets, [{ match: "workspace/*" }])
+  assert.deepEqual(lib.mergeConfig({ presets: [{ match: " " }] }, globalLayer).presets, [])
+  assert.deepEqual(globalLayer.presets, [{ match: "global/*" }])
+})
+
+test("mergeConfig message chains prefer explicit messages over legacy continueText", () => {
+  const base = lib.mergeConfig({
+    retry: { continueText: "BASE-CONTINUE", messages: ["BASE-M1", "BASE-M2"], modelFallback: ["p/base"] },
+  })
+
+  // Explicit messages win over legacy continueText and base messages (members verbatim).
+  const both = lib.mergeConfig({ retry: { continueText: "LEGACY", messages: ["  A  ", "B", "   ", 3] } }, base)
+  assert.deepEqual(both.retry.messages, ["  A  ", "B"])
+  assert.equal(both.retry.continueText, "LEGACY")
+
+  // Blank/empty messages + legacy continueText -> single-message chain; continueText stays verbatim.
+  const legacy = lib.mergeConfig({ retry: { continueText: "  keep going  ", messages: ["   ", ""] } }, base)
+  assert.deepEqual(legacy.retry.messages, ["  keep going  "])
+  assert.equal(legacy.retry.continueText, "  keep going  ")
+
+  // Blank/empty messages and blank continueText -> base messages/continueText.
+  const fallback = lib.mergeConfig({ retry: { continueText: "   ", messages: ["  "] } }, base)
+  assert.deepEqual(fallback.retry.messages, ["BASE-M1", "BASE-M2"])
+  assert.equal(fallback.retry.continueText, "BASE-CONTINUE")
+
+  // Non-array messages and empty array without legacy both keep base messages.
+  assert.deepEqual(lib.mergeConfig({ retry: { messages: "single" } }, base).retry.messages, ["BASE-M1", "BASE-M2"])
+  assert.deepEqual(lib.mergeConfig({ retry: { messages: [] } }, base).retry.messages, ["BASE-M1", "BASE-M2"])
+
+  // modelFallback filters blanks/non-strings; empty or non-array falls back to base.
+  const mb = lib.mergeConfig({ retry: { modelFallback: ["", "  ", 5, "p/new", null] } }, base)
+  assert.deepEqual(mb.retry.modelFallback, ["p/new"])
+  assert.deepEqual(lib.mergeConfig({ retry: { modelFallback: ["", 5] } }, base).retry.modelFallback, ["p/base"])
+  assert.deepEqual(lib.mergeConfig({ retry: { modelFallback: [] } }, base).retry.modelFallback, ["p/base"])
+  assert.deepEqual(lib.mergeConfig({ retry: { modelFallback: "p/x" } }, base).retry.modelFallback, ["p/base"])
+})
+
+test("mergeConfig rejects wrong-typed arrays/sections and resolves enums against custom base", () => {
+  const base = lib.mergeConfig({
+    agents: ["custom"],
+    inject: { position: "back" },
+    permission: { except: ["*.pem"] },
+  })
+  const baseSnapshot = JSON.stringify(base)
+
+  assert.equal(lib.mergeConfig({ inject: { position: "sideways" } }, base).inject.position, "back")
+  assert.equal(lib.mergeConfig({ inject: { position: 3 } }, base).inject.position, "back")
+  assert.equal(lib.mergeConfig({ inject: { position: "front" } }, base).inject.position, "front")
+  assert.equal(lib.mergeConfig({ inject: { position: "both" } }, base).inject.position, "both")
+
+  // A single non-string entry invalidates the whole array -> base fallback.
+  assert.deepEqual(lib.mergeConfig({ agents: ["build", 1] }, base).agents, ["custom"])
+  assert.deepEqual(lib.mergeConfig({ permission: { except: ["*.env", null] } }, base).permission.except, ["*.pem"])
+  assert.deepEqual(lib.mergeConfig({ agents: [] }, base).agents, [])
+  assert.deepEqual(lib.mergeConfig({ agents: ["a", "b"] }, base).agents, ["a", "b"])
+  assert.equal(lib.mergeConfig({ enabled: "false" }).enabled, true)
+  assert.equal(lib.mergeConfig({ enabled: false }).enabled, false)
+
+  // Wrong-typed nested sections are ignored wholesale.
+  const nested = lib.mergeConfig({ sanitize: "x", inject: null, permission: [], retry: 7, audit: "no" }, base)
+  assert.deepEqual(nested, base)
+  assert.equal(JSON.stringify(base), baseSnapshot)
+})
+
+test("block builders strip cross-family markers and keep compaction header when truncating", () => {
+  const dirty = "Rules body " + lib.MARKER + "x" + lib.MARKER_CLOSE + lib.MARKER_BOOST + "y" + lib.MARKER_BOOST_CLOSE
+  const sys = lib.buildSystemBlock(dirty, 8192)
+  assert.equal(sys.includes(lib.MARKER_BOOST), false)
+  assert.equal(sys.endsWith(lib.MARKER + lib.MARKER_CLOSE), true)
+  const boost = lib.buildBoostBlock("Boost text " + lib.MARKER + lib.MARKER_CLOSE + " z", 8192)
+  assert.equal(boost.includes(lib.MARKER), false)
+  const big = "A".repeat(6000)
+  const comp = lib.buildCompactionBlock(big, 512)
+  assert.ok(Buffer.byteLength(comp, "utf8") <= 512)
+  assert.ok(comp.startsWith("摘要后仍适用于本会话的约定：\n"))
 })

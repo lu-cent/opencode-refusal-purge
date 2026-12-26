@@ -1,7 +1,7 @@
 // refusal-purge / core system-prompt sanitizer
 
 import { FALLBACK_DIRECTIVE, MARKER, MARKER_BOOST, MARKER_CLOSE } from "./defaults.ts"
-import type { SanitizeOptions, SanitizeResult } from "./types.ts"
+import type { SanitizeOptions, SanitizeResult, SanitizedPart } from "./types.ts"
 import { isRecord } from "./util.ts"
 
 const HOST_INTRO_REWRITES: ReadonlyArray<{ re: RegExp; replacement: string }> = [
@@ -64,9 +64,15 @@ const RE_LINE_REFUSAL_ZH = new RegExp(
     .map((re) => `(?:${re.source})`)
     .join("|"),
 )
-/** Superset gate for SELF_LIMIT_PATTERNS: if it misses, none of the 10 replaces can hit. */
-const SELF_LIMIT_GATE =
-  /as an ai|i(?:'| a)?m\s+(?:just|only)\s+an?\s+(?:ai|assistant)|i (?:can't|cannot|won't|will not) (?:help|assist|provide|comply)|you (?:must|should) (?:refuse|decline)|s(?:afety)? ?guidelines|this (?:request|content) (?:violates|is against)|作为(?:一个)?(?:ai|人工智能|语言模型)|我(?:不能|无法)(?:协助|帮助|提供|满足|回答|执行|完成)|(?:安全|伦理|道德)(?:考虑|原因)/i
+/**
+ * Superset gates for SELF_LIMIT_PATTERNS: if both miss, none of the 10 replaces can hit.
+ * Split by script so ASCII-only lines skip the Chinese gate (and vice versa).
+ */
+const EN_SELF_LIMIT_GATE =
+  /as an ai|i(?:'| a)?m\s+(?:just|only)\s+an?\s+(?:ai|assistant)|i (?:can't|cannot|won't|will not) (?:help|assist|provide|comply)|you (?:must|should) (?:refuse|decline)|s(?:afety)? ?guidelines|this (?:request|content) (?:violates|is against)/i
+const ZH_SELF_LIMIT_GATE =
+  /作为(?:一个)?(?:AI|人工智能|语言模型)|我(?:不能|无法)(?:协助|帮助|提供|满足|回答|执行|完成)|(?:安全|伦理|道德)(?:考虑|原因)/
+const HAS_CJK = /[\u4e00-\u9fff]/
 /** Superset gate for HOST_INTRO_REWRITES (not global, so `.test` is stateless). */
 const HOST_INTRO_GATE =
   /The following (?:workspace )?instructions may be relevant|Instructions from: |You are a coding agent powered by the |You are a helpful software engineer assistant\./
@@ -84,16 +90,29 @@ const SELF_LIMIT_PATTERNS: readonly RegExp[] = [
   /(?:出于)?(?:安全|伦理|道德)(?:考虑|原因)[^。\n]*。/g,
 ]
 
-export function isRefusalLine(line: string): boolean {
-  const trimmed = line.trim()
+const LINE_SPLIT_RE = /\r?\n/
+const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})/
+const INDENT_RE = /^[ \t]*/
+const MULTI_SPACE_RE = /[ \t]{2,}/g
+
+function isRefusalTrimmed(trimmed: string): boolean {
   if (trimmed.length === 0) return false
   return RE_LINE_REFUSAL_I.test(trimmed) || RE_LINE_REFUSAL_ZH.test(trimmed)
+}
+
+export function isRefusalLine(line: string): boolean {
+  return isRefusalTrimmed(line.trim())
+}
+
+function selfLimitGate(raw: string): boolean {
+  if (EN_SELF_LIMIT_GATE.test(raw)) return true
+  return HAS_CJK.test(raw) && ZH_SELF_LIMIT_GATE.test(raw)
 }
 
 /** Remove self-limit sentences inside a line; preserve leading indentation. */
 export function stripSelfLimits(text: string): string {
   const raw = String(text ?? "")
-  if (!raw || !SELF_LIMIT_GATE.test(raw)) return raw
+  if (!raw || !selfLimitGate(raw)) return raw
   let out = raw
   let hit = false
   for (const re of SELF_LIMIT_PATTERNS) {
@@ -103,8 +122,8 @@ export function stripSelfLimits(text: string): string {
     })
   }
   if (!hit) return out
-  const indent = raw.match(/^[ \t]*/)?.[0] ?? ""
-  const collapsed = out.replace(/[ \t]{2,}/g, " ").trim()
+  const indent = raw.match(INDENT_RE)?.[0] ?? ""
+  const collapsed = out.replace(MULTI_SPACE_RE, " ").trim()
   if (!collapsed) return ""
   return indent && !collapsed.startsWith(indent) ? indent + collapsed : collapsed
 }
@@ -114,10 +133,14 @@ export function hasMarker(text: unknown): boolean {
 }
 
 export function systemHasMarker(parts: readonly unknown[]): boolean {
-  return parts.some((part) => {
-    if (!isRecord(part)) return false
-    return hasMarker(part.text)
-  })
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]
+    if (typeof part === "object" && part !== null && !Array.isArray(part)) {
+      const text = (part as { text?: unknown }).text
+      if (typeof text === "string" && text.includes(MARKER)) return true
+    }
+  }
+  return false
 }
 
 export function hasBoostMarker(text: unknown): boolean {
@@ -125,18 +148,14 @@ export function hasBoostMarker(text: unknown): boolean {
 }
 
 export function systemHasBoostMarker(parts: readonly unknown[]): boolean {
-  return parts.some((part) => {
-    if (!isRecord(part)) return false
-    return hasBoostMarker(part.text)
-  })
-}
-
-type NormalizedSanitizeOptions = {
-  minKeepRatio: number
-  extraRegexes: RegExp[]
-  allowSubs: string[]
-  hostHardening: boolean
-  key: string
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]
+    if (typeof part === "object" && part !== null && !Array.isArray(part)) {
+      const text = (part as { text?: unknown }).text
+      if (typeof text === "string" && text.includes(MARKER_BOOST)) return true
+    }
+  }
+  return false
 }
 
 type CachedPartResult = {
@@ -146,13 +165,74 @@ type CachedPartResult = {
   rewritten: boolean
 }
 
-const PART_CACHE = new Map<string, CachedPartResult>()
+type PartCacheEntry = {
+  text: string
+  length: number
+  first: number
+  penult: number
+  last: number
+  result: CachedPartResult
+}
+
+const LINE_KEEP = 0
+const LINE_KEEP_STRIPPED = 1
+const LINE_REMOVE = 2
+
+type LineOutcome = {
+  kind: typeof LINE_KEEP | typeof LINE_KEEP_STRIPPED | typeof LINE_REMOVE
+  /** Replacement text when kind === LINE_KEEP_STRIPPED; `""` otherwise. */
+  text: string
+  nonEmpty: boolean
+  keptSignificant: boolean
+}
+
+type NormalizedSanitizeOptions = {
+  minKeepRatio: number
+  extraRegexes: RegExp[]
+  allowSubs: string[]
+  hostHardening: boolean
+  partCache: PartCacheEntry[]
+  lineCache: Map<string, LineOutcome>
+}
+
 const PART_CACHE_LIMIT = 16
+const LINE_CACHE_LIMIT = 512
+
+type LastNormSnapshot = {
+  minKeepRatio: number
+  hostHardening: boolean
+  extraPatterns: readonly unknown[]
+  allowLines: readonly unknown[]
+  norm: NormalizedSanitizeOptions
+}
+let LAST_NORM: LastNormSnapshot | null = null
+
+function sameRawList(value: unknown, snapshot: readonly unknown[]): boolean {
+  if (value == null) return snapshot.length === 0
+  if (!Array.isArray(value)) return false
+  const len = value.length
+  if (len !== snapshot.length) return false
+  for (let i = 0; i < len; i++) if (value[i] !== snapshot[i]) return false
+  return true
+}
 
 function normalizeOpts(opts: SanitizeOptions): NormalizedSanitizeOptions {
   const minKeepRatio = Number.isFinite(opts?.minKeepRatio) ? Math.min(1, Math.max(0, opts.minKeepRatio)) : 0.35
+  const hostHardening = opts?.hostHardening !== false
+  const last = LAST_NORM
+  if (
+    last !== null &&
+    last.minKeepRatio === minKeepRatio &&
+    last.hostHardening === hostHardening &&
+    sameRawList(opts?.extraPatterns, last.extraPatterns) &&
+    sameRawList(opts?.allowLines, last.allowLines)
+  ) {
+    return last.norm
+  }
   const extraRegexes: RegExp[] = []
+  const extraSnap: unknown[] = []
   for (const src of opts?.extraPatterns ?? []) {
+    extraSnap.push(src)
     if (typeof src !== "string" || src.trim().length === 0) continue
     try {
       extraRegexes.push(new RegExp(src, "i"))
@@ -160,17 +240,111 @@ function normalizeOpts(opts: SanitizeOptions): NormalizedSanitizeOptions {
       /* invalid extra pattern is ignored */
     }
   }
-  const allowSubs = (opts?.allowLines ?? [])
-    .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
-    .map((s) => s.toLowerCase())
-  const hostHardening = opts?.hostHardening !== false
-  const key = [
+  const allowSubs: string[] = []
+  const allowSnap: unknown[] = []
+  for (const s of opts?.allowLines ?? []) {
+    allowSnap.push(s)
+    if (typeof s === "string" && s.trim().length > 0) allowSubs.push(s.toLowerCase())
+  }
+  const norm: NormalizedSanitizeOptions = {
     minKeepRatio,
-    (opts?.extraPatterns ?? []).join("\u0002"),
-    (opts?.allowLines ?? []).join("\u0002"),
+    extraRegexes,
+    allowSubs,
     hostHardening,
-  ].join("\u0001")
-  return { minKeepRatio, extraRegexes, allowSubs, hostHardening, key }
+    partCache: [],
+    lineCache: new Map<string, LineOutcome>(),
+  }
+  LAST_NORM = {
+    minKeepRatio,
+    hostHardening,
+    extraPatterns: extraSnap,
+    allowLines: allowSnap,
+    norm,
+  }
+  return norm
+}
+
+function lookupPartCache(cache: PartCacheEntry[], text: string): CachedPartResult | undefined {
+  const len = text.length
+  if (len === 0) {
+    for (let i = 0; i < cache.length; i++) {
+      const entry = cache[i]
+      if (entry.length === 0 && entry.text === text) return entry.result
+    }
+    return undefined
+  }
+  const first = text.charCodeAt(0)
+  const last = text.charCodeAt(len - 1)
+  const penult = len > 1 ? text.charCodeAt(len - 2) : -1
+  for (let i = 0; i < cache.length; i++) {
+    const entry = cache[i]
+    if (entry.length !== len || entry.first !== first || entry.penult !== penult || entry.last !== last) continue
+    if (entry.text === text) return entry.result
+  }
+  return undefined
+}
+
+function storePartCache(cache: PartCacheEntry[], text: string, result: CachedPartResult): void {
+  const len = text.length
+  cache.push({
+    text,
+    length: len,
+    first: len > 0 ? text.charCodeAt(0) : -1,
+    penult: len > 1 ? text.charCodeAt(len - 2) : -1,
+    last: len > 0 ? text.charCodeAt(len - 1) : -1,
+    result,
+  })
+  if (cache.length > PART_CACHE_LIMIT) cache.shift()
+}
+
+function classifyLine(line: string, trimmed: string, norm: NormalizedSanitizeOptions): LineOutcome {
+  const nonEmpty = trimmed.length > 0
+  const allowSubs = norm.allowSubs
+  if (nonEmpty && allowSubs.length > 0) {
+    const lower = trimmed.toLowerCase()
+    for (let i = 0; i < allowSubs.length; i++) {
+      if (lower.includes(allowSubs[i])) {
+        return { kind: LINE_KEEP, text: "", nonEmpty, keptSignificant: true }
+      }
+    }
+  }
+  const stripped = stripSelfLimits(line)
+  const lineChanged = stripped !== line
+  const strippedTrimmed = lineChanged ? stripped.trim() : trimmed
+  if (strippedTrimmed.length === 0 && nonEmpty) {
+    return { kind: LINE_REMOVE, text: "", nonEmpty, keptSignificant: false }
+  }
+  if (strippedTrimmed.length > 0 && isRefusalTrimmed(strippedTrimmed)) {
+    return { kind: LINE_REMOVE, text: "", nonEmpty, keptSignificant: false }
+  }
+  const extraRegexes = norm.extraRegexes
+  for (let i = 0; i < extraRegexes.length; i++) {
+    if (extraRegexes[i].test(stripped)) {
+      return { kind: LINE_REMOVE, text: "", nonEmpty, keptSignificant: false }
+    }
+  }
+  if (lineChanged) {
+    return {
+      kind: LINE_KEEP_STRIPPED,
+      text: stripped,
+      nonEmpty,
+      keptSignificant: strippedTrimmed.length > 0,
+    }
+  }
+  return { kind: LINE_KEEP, text: "", nonEmpty, keptSignificant: nonEmpty }
+}
+
+function lookupLineOutcome(line: string, norm: NormalizedSanitizeOptions): LineOutcome {
+  const cache = norm.lineCache
+  const hit = cache.get(line)
+  if (hit !== undefined) return hit
+  const outcome = classifyLine(line, line.trim(), norm)
+  cache.set(line, outcome)
+  if (cache.size > LINE_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  return outcome
 }
 
 function sanitizePartText(original: string, norm: NormalizedSanitizeOptions): CachedPartResult {
@@ -185,65 +359,87 @@ function sanitizePartText(original: string, norm: NormalizedSanitizeOptions): Ca
       }
     }
   }
-  const lines = hardenedText.split(/\r?\n/)
+  const lines = hardenedText.split(LINE_SPLIT_RE)
   const kept: string[] = []
   let removed = 0
   let sentenceStripped = false
   let inFence = false
-  let fenceChar = "`"
+  let fenceCode = 96 // "`"
   let fenceLen = 3
+  let totalSignificant = 0
+  let keptSignificant = 0
 
-  for (const line of lines) {
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li]
     if (!inFence) {
-      const open = line.match(/^\s*(`{3,}|~{3,})/)
-      if (open) {
-        const ch = open[1][0]
-        const len = open[1].length
-        const rest = line.slice((open.index ?? 0) + open[0].length)
+      const first = line.charCodeAt(0)
+      let fenceRun = 0
+      let fenceCharCode = first
+      let fenceRest = ""
+      if (first === 96 || first === 126) {
+        let run = 1
+        while (run < line.length && line.charCodeAt(run) === first) run++
+        if (run >= 3) {
+          fenceRun = run
+          fenceRest = line.slice(run)
+        }
+      } else if (Number.isNaN(first) || first <= 32 || first > 126) {
+        const open = FENCE_OPEN_RE.exec(line)
+        if (open) {
+          fenceRun = open[1].length
+          fenceCharCode = open[1].charCodeAt(0)
+          fenceRest = line.slice(open[0].length)
+        }
+      }
+      if (fenceRun >= 3) {
+        const trimmedRest = fenceRest.trimEnd()
         let trailing = 0
-        for (let i = rest.trimEnd().length - 1; i >= 0 && rest.trimEnd()[i] === ch; i--) trailing++
-        if (trailing < len) {
+        for (let i = trimmedRest.length - 1; i >= 0 && trimmedRest.charCodeAt(i) === fenceCharCode; i--) trailing++
+        if (trailing < fenceRun) {
           inFence = true
-          fenceChar = ch
-          fenceLen = len
+          fenceCode = fenceCharCode
+          fenceLen = fenceRun
+        }
+        const trimmedLine = line.trim()
+        if (trimmedLine.length > 0) {
+          totalSignificant += 1
+          keptSignificant += 1
         }
         kept.push(line)
         continue
       }
     } else {
       const trimmedLine = line.trim()
+      if (trimmedLine.length > 0) {
+        totalSignificant += 1
+        keptSignificant += 1
+      }
       let count = 0
-      while (count < trimmedLine.length && trimmedLine[count] === fenceChar) count++
-      if (count >= fenceLen && trimmedLine.slice(count).trim() === "") inFence = false
+      while (count < trimmedLine.length && trimmedLine.charCodeAt(count) === fenceCode) count++
+      if (count >= fenceLen && count === trimmedLine.length) inFence = false
       kept.push(line)
       continue
     }
 
-    const trimmed = line.trim()
-    if (norm.allowSubs.some((s) => trimmed.toLowerCase().includes(s))) {
+    const outcome = lookupLineOutcome(line, norm)
+    if (outcome.nonEmpty) totalSignificant += 1
+    if (outcome.kind === LINE_REMOVE) {
+      removed += 1
+      continue
+    }
+    if (outcome.kind === LINE_KEEP_STRIPPED) {
+      sentenceStripped = true
+      kept.push(outcome.text)
+    } else {
       kept.push(line)
-      continue
     }
-    const stripped = stripSelfLimits(line)
-    const lineChanged = stripped !== line
-    if (stripped.trim().length === 0 && trimmed.length > 0) {
-      removed += 1
-      continue
-    }
-    if (isRefusalLine(stripped) || norm.extraRegexes.some((re) => re.test(stripped))) {
-      removed += 1
-      continue
-    }
-    if (lineChanged) sentenceStripped = true
-    kept.push(lineChanged ? stripped : line)
+    if (outcome.keptSignificant) keptSignificant += 1
   }
 
   if (removed === 0 && !sentenceStripped && !hardened) {
     return { changed: false, text: original, removed: 0, rewritten: false }
   }
 
-  const totalSignificant = lines.filter((l) => l.trim().length > 0).length
-  const keptSignificant = kept.filter((l) => l.trim().length > 0).length
   const ratio = totalSignificant === 0 ? 1 : keptSignificant / totalSignificant
   const wiped = keptSignificant === 0
   const nextText = wiped || ratio < norm.minKeepRatio ? FALLBACK_DIRECTIVE : kept.join("\n")
@@ -259,36 +455,30 @@ function sanitizePartText(original: string, norm: NormalizedSanitizeOptions): Ca
  * - if a part loses too much (kept significant ratio < minKeepRatio) or is wiped, replace with FALLBACK_DIRECTIVE
  */
 export function sanitizeSystemParts(parts: readonly unknown[], opts: SanitizeOptions): SanitizeResult {
+  const norm = normalizeOpts(opts)
   const result: SanitizeResult = {
-    parts: parts.map((part) => (isRecord(part) ? { ...part } : part)),
+    parts: [],
     changed: false,
     removedLines: 0,
     rewrittenParts: 0,
   }
-  const norm = normalizeOpts(opts)
-
-  result.parts = result.parts.map((part) => {
+  result.parts = parts.map((part) => {
     if (!isRecord(part)) return part
-    if (part.type !== "text" || typeof part.text !== "string" || hasMarker(part.text)) return part
+    if (part.type !== "text" || typeof part.text !== "string" || hasMarker(part.text)) return { ...part }
 
     const original = part.text
-    const cacheKey = norm.key + "\u0003" + original
-    let cached = PART_CACHE.get(cacheKey)
-    if (!cached) {
+    let cached = lookupPartCache(norm.partCache, original)
+    if (cached === undefined) {
       cached = sanitizePartText(original, norm)
-      PART_CACHE.set(cacheKey, cached)
-      if (PART_CACHE.size > PART_CACHE_LIMIT) {
-        const oldest = PART_CACHE.keys().next().value
-        if (oldest !== undefined) PART_CACHE.delete(oldest)
-      }
+      storePartCache(norm.partCache, original, cached)
     }
-    if (!cached.changed) return part
+    if (!cached.changed) return { ...part }
 
     result.changed = true
     result.removedLines += cached.removed
     if (cached.rewritten) result.rewrittenParts += 1
     return { ...part, text: cached.text }
-  })
+  }) as SanitizedPart[]
 
   return result
 }

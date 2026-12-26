@@ -43,8 +43,10 @@ export interface SanitizeOptions {
   hostHardening?: boolean
 }
 
+export type SanitizedPart = Record<string, any>
+
 export interface SanitizeResult {
-  parts: unknown[]
+  parts: SanitizedPart[]
   changed: boolean
   removedLines: number
   rewrittenParts: number

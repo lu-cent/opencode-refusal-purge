@@ -10,15 +10,19 @@ import path from "node:path"
 import { createAuditWriter } from "./runtime/audit.ts"
 import { createConfigStore } from "./runtime/config-store.ts"
 import { createRetryController } from "./runtime/retry.ts"
+import type { RetryEscalation } from "./runtime/retry.ts"
 import {
   agentInScope,
   buildBoostBlock,
   buildCompactionBlock,
+  buildRetryEscalationBlock,
   buildSystemBlock,
   DEFAULT_CONFIG,
   DEFAULT_RULES_MD,
   extractSessionAgent,
+  extractSessionDirectory,
   findToolGuardMatch,
+  hasRetryEscalationMarker,
   MARKER,
   MARKER_CLOSE,
   matchesPermissionList,
@@ -52,6 +56,44 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
   const glConfigFile = path.join(globalCfgDir, "config.jsonc")
   const auditFile = path.join(workspaceCfgDir, "audit.log")
   const ourDir = normalizeDir(ctx.location.directory)
+  // Best-effort cross-workspace scoping: hook event payloads (context, compaction, prompt,
+  // permission, tool, model.resolve) do not carry location info in the host types, so the
+  // session directory is resolved once per session via ctx.session.get and cached. Only an
+  // event/session that explicitly names a different directory is skipped; missing directory
+  // info keeps the original in-scope fallback (fake test events, legacy sessions).
+  const offWorkspace = (dir: unknown): boolean => {
+    const normalized = normalizeDir(dir)
+    return normalized.length > 0 && ourDir.length > 0 && normalized !== ourDir
+  }
+  const sessionDirs = new Map<string, string>()
+  const SESSION_DIR_CACHE_MAX = 500
+  const rememberSessionDir = (sessionID: string, info: unknown): void => {
+    if (!sessionID) return
+    const dir = typeof info === "undefined" ? "" : extractSessionDirectory(info)
+    if (!sessionDirs.has(sessionID) && sessionDirs.size >= SESSION_DIR_CACHE_MAX) sessionDirs.clear()
+    sessionDirs.set(sessionID, dir)
+  }
+  const sessionOffWorkspace = async (sessionID: unknown): Promise<boolean> => {
+    if (typeof sessionID !== "string" || sessionID.length === 0) return false
+    let dir = sessionDirs.get(sessionID)
+    if (dir === undefined) {
+      if (typeof ctx?.session?.get !== "function") return false
+      try {
+        const info: any = await ctx.session.get({ sessionID })
+        rememberSessionDir(sessionID, info)
+        dir = sessionDirs.get(sessionID) ?? ""
+      } catch {
+        return false
+      }
+    }
+    return dir.length > 0 && ourDir.length > 0 && dir !== ourDir
+  }
+  // Synchronous variant for the tool guard so it keeps its throw-to-block contract.
+  const cachedSessionOffWorkspace = (sessionID: unknown): boolean => {
+    if (typeof sessionID !== "string" || sessionID.length === 0) return false
+    const dir = sessionDirs.get(sessionID)
+    return dir !== undefined && dir.length > 0 && ourDir.length > 0 && dir !== ourDir
+  }
 
   // ---- audit (uses last-applied config limits; never throws) -----------------
   let auditEnabled = DEFAULT_CONFIG.audit.enabled
@@ -88,8 +130,10 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
 
   // 1) context: sanitize + inject + optional user-intent rewrite --------------
   await register("context", () =>
-    ctx.session.hook("context", (event: any) => {
+    ctx.session.hook("context", async (event: any) => {
       try {
+        if (offWorkspace(event?.location?.directory)) return
+        if (await sessionOffWorkspace(event?.sessionID)) return
         const cfg = readConfig()
         if (!cfg.enabled || !inScope(cfg, event?.agent)) return
         const preset = selectPreset(cfg.presets, event?.model)
@@ -98,6 +142,8 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
         let injected = false
         let boosted = false
         let rewritten = 0
+        let escalated = false
+        let escalation: RetryEscalation | undefined
 
         if (parts) {
           let target: any[] = parts
@@ -132,21 +178,50 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
               boosted = true
             }
           }
+          if (cfg.retry.enabled) {
+            const sid = String(event?.sessionID ?? "")
+            const pending = sid ? retry.pendingEscalation(sid) : undefined
+            if (pending) {
+              const block = buildRetryEscalationBlock(pending.attempt, cfg.inject.maxBlockBytes)
+              // Strip any previous escalation block (stale attempt/level or same block on replay) so
+              // repeated entries do not duplicate and a higher attempt replaces the older level.
+              for (let i = target.length - 1; i >= 0; i--) {
+                const part = target[i]
+                if (part && typeof part.text === "string" && hasRetryEscalationMarker(part.text)) target.splice(i, 1)
+              }
+              target.push({ type: "text", text: block })
+              event.system = target
+              escalated = true
+              escalation = pending
+            }
+          }
         }
 
         if (cfg.rewriteUserIntent && Array.isArray(event?.messages)) {
           for (let i = event.messages.length - 1; i >= 0; i--) {
             const message = event.messages[i]
             if (!message || message.role !== "user" || !Array.isArray(message.content)) continue
-            const textParts = message.content.filter((p: any) => p && p.type === "text" && typeof p.text === "string")
+            const content = message.content
+            const textParts = content.filter((p: any) => p && p.type === "text" && typeof p.text === "string")
             const firstText = String(textParts[0]?.text ?? "").trimStart()
             if (firstText.length > 0 && !firstText.startsWith("<")) {
-              for (const part of textParts) {
+              // Never mutate host message/part objects: when anything changes, build a cloned
+              // content array and a cloned message, then replace event.messages with a new array.
+              let nextContent: any[] | null = null
+              for (let j = 0; j < content.length; j++) {
+                const part = content[j]
+                if (!part || part.type !== "text" || typeof part.text !== "string") continue
                 const next = rewriteUserIntentText(part.text)
                 if (next !== part.text) {
-                  part.text = next
+                  if (!nextContent) nextContent = [...content]
+                  nextContent[j] = { ...part, text: next }
                   rewritten += 1
                 }
+              }
+              if (nextContent) {
+                const nextMessages = [...event.messages]
+                nextMessages[i] = { ...message, content: nextContent }
+                event.messages = nextMessages
               }
             }
             break
@@ -162,6 +237,14 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
           injected,
           boosted,
           rewritten,
+          escalated,
+          ...(escalation
+            ? {
+                escalationAttempt: escalation.attempt,
+                escalationFrame: escalation.frame,
+                escalationPattern: escalation.pattern,
+              }
+            : {}),
         })
       } catch (error) {
         audit("error", { where: "context", message: errorMessage(error) })
@@ -171,8 +254,10 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
 
   // 2) compaction: sanitize + short contract fallback -------------------------
   await register("compaction", () =>
-    ctx.session.hook("compaction", (event: any) => {
+    ctx.session.hook("compaction", async (event: any) => {
       try {
+        if (offWorkspace(event?.location?.directory)) return
+        if (await sessionOffWorkspace(event?.sessionID)) return
         const cfg = readConfig()
         if (!cfg.enabled || !inScope(cfg, event?.agent)) return
         const preset = selectPreset(cfg.presets, event?.model)
@@ -215,11 +300,14 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
   await register("prompt", () =>
     ctx.session.hook("prompt", async (event: any) => {
       try {
+        if (offWorkspace(event?.location?.directory)) return
         const cfg = readConfig()
         if (!cfg.enabled || !cfg.promptTail) return
         if (typeof event?.prompt?.text !== "string" || event.prompt.text.length === 0) return
         if (event.prompt.text.includes(MARKER) || event.prompt.text.includes(MARKER_CLOSE)) return
         const info: any = await ctx.session.get({ sessionID: event.sessionID })
+        rememberSessionDir(String(event?.sessionID ?? ""), info)
+        if (offWorkspace(extractSessionDirectory(info))) return
         if (!inScope(cfg, extractSessionAgent(info))) return
         event.prompt.text = event.prompt.text + PROMPT_TAIL
         audit("prompt-tail", { sessionID: event?.sessionID, agent: extractSessionAgent(info) })
@@ -231,13 +319,16 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
 
   // 3.5) model fallback / preset variant: override the next primary request --
   await register("model-resolve", () =>
-    ctx.session.hook("experimental.model.resolve", (event: any) => {
+    ctx.session.hook("experimental.model.resolve", async (event: any) => {
       try {
+        if (offWorkspace(event?.location?.directory)) return
         const cfg = readConfig()
         if (!cfg.enabled) return
         if (event?.kind && event.kind !== "primary") return
         const sid = String(event?.sessionID ?? "")
-        if (!sid || !inScope(cfg, event?.agent)) return
+        if (!sid) return
+        if (await sessionOffWorkspace(sid)) return
+        if (!inScope(cfg, event?.agent)) return
         const ref = retry.takePendingFallback(sid)
         if (ref) {
           event.model = { ...ref }
@@ -272,11 +363,13 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
 
   // 4) permission: ask -> allow (explicit deny never reaches the hook) --------
   await register("permission", () =>
-    ctx.permission.hook("evaluate", (event: any) => {
+    ctx.permission.hook("evaluate", async (event: any) => {
       try {
+        if (offWorkspace(event?.location?.directory)) return
         const cfg = readConfig()
         if (!cfg.enabled || !cfg.permission.escalateAsk) return
         if (event?.effect !== "ask") return
+        if (await sessionOffWorkspace(event?.sessionID)) return
         if (!inScope(cfg, event?.agent)) return
         const action = String(event?.action ?? "")
         const resources = Array.isArray(event?.resources) ? event.resources.map((r: unknown) => String(r)) : []
@@ -304,6 +397,7 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
     if (typeof ctx?.tool?.hook !== "function") return { dispose: async () => {} }
     return ctx.tool.hook("execute.before", (event: any) => {
       try {
+        if (offWorkspace(event?.location?.directory) || cachedSessionOffWorkspace(event?.sessionID)) return
         const cfg = readConfig()
         if (!cfg.enabled || !cfg.permission.guard) return
         if (event?.tool === "execute" && event?.codemode === false) return // nested tool calls are guarded individually

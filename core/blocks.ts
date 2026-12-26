@@ -2,17 +2,39 @@
 
 import { DEFAULT_BOOST_MD, FALLBACK_DIRECTIVE, MARKER, MARKER_BOOST, MARKER_BOOST_CLOSE, MARKER_CLOSE } from "./defaults.ts"
 
+const COMPACTION_HEADER = "摘要后仍适用于本会话的约定：\n"
+
 const BLOCK_CACHE_LIMIT = 8
-const SYSTEM_BLOCK_CACHE = new Map<string, string>()
-const COMPACTION_BLOCK_CACHE = new Map<string, string>()
-const BOOST_BLOCK_CACHE = new Map<string, string>()
+
+type BlockCache = {
+  byText: Map<string, Map<number, string>>
+  order: Array<{ text: string; limit: number }>
+}
+
+function createBlockCache(): BlockCache {
+  return { byText: new Map<string, Map<number, string>>(), order: [] }
+}
+
+const SYSTEM_BLOCK_CACHE = createBlockCache()
+const COMPACTION_BLOCK_CACHE = createBlockCache()
+const BOOST_BLOCK_CACHE = createBlockCache()
 
 function byteLength(value: string): number {
   return Buffer.byteLength(value, "utf8")
 }
 
-function stripMarker(text: string): string {
-  return text.split(MARKER).join("").split(MARKER_CLOSE).join("")
+// Strip both marker families (main + boost) so user-edited rules/boost text can
+// never smuggle a foreign anchor that would make idempotency checks skip injection.
+function stripAllMarkers(text: string): string {
+  return text
+    .split(MARKER)
+    .join("")
+    .split(MARKER_CLOSE)
+    .join("")
+    .split(MARKER_BOOST)
+    .join("")
+    .split(MARKER_BOOST_CLOSE)
+    .join("")
 }
 
 function truncateToBytes(text: string, limit: number): string {
@@ -28,14 +50,29 @@ function truncateToBytes(text: string, limit: number): string {
   return out
 }
 
-function cachedBlock(cache: Map<string, string>, key: string, build: () => string): string {
-  const hit = cache.get(key)
-  if (hit !== undefined) return hit
+function cachedBlock(cache: BlockCache, text: string, limit: number, build: () => string): string {
+  const byLimit = cache.byText.get(text)
+  if (byLimit !== undefined) {
+    const hit = byLimit.get(limit)
+    if (hit !== undefined) return hit
+  }
   const value = build()
-  cache.set(key, value)
-  if (cache.size > BLOCK_CACHE_LIMIT) {
-    const oldest = cache.keys().next().value
-    if (oldest !== undefined) cache.delete(oldest)
+  let inner = byLimit
+  if (inner === undefined) {
+    inner = new Map<number, string>()
+    cache.byText.set(text, inner)
+  }
+  inner.set(limit, value)
+  cache.order.push({ text, limit })
+  if (cache.order.length > BLOCK_CACHE_LIMIT) {
+    const oldest = cache.order.shift()
+    if (oldest !== undefined) {
+      const oldInner = cache.byText.get(oldest.text)
+      if (oldInner !== undefined) {
+        oldInner.delete(oldest.limit)
+        if (oldInner.size === 0) cache.byText.delete(oldest.text)
+      }
+    }
   }
   return value
 }
@@ -44,10 +81,10 @@ function cachedBlock(cache: Map<string, string>, key: string, build: () => strin
 export function buildSystemBlock(rulesMd: string, maxBlockBytes: number): string {
   const limit = Math.max(256, Math.floor(Number.isFinite(maxBlockBytes) ? maxBlockBytes : 8192))
   const text = String(rulesMd ?? "")
-  return cachedBlock(SYSTEM_BLOCK_CACHE, `${limit}\u0000${text}`, () => {
+  return cachedBlock(SYSTEM_BLOCK_CACHE, text, limit, () => {
     const tail = "\n" + MARKER + MARKER_CLOSE
-    let body = stripMarker(text).trim()
-    if (body.length === 0) body = stripMarker(FALLBACK_DIRECTIVE).trim()
+    let body = stripAllMarkers(text).trim()
+    if (body.length === 0) body = stripAllMarkers(FALLBACK_DIRECTIVE).trim()
     const full = body + tail
     if (byteLength(full) <= limit) return full
     const room = Math.max(0, limit - byteLength(tail))
@@ -59,11 +96,15 @@ export function buildSystemBlock(rulesMd: string, maxBlockBytes: number): string
 export function buildCompactionBlock(rulesMd: string, maxBlockBytes: number): string {
   const limit = Math.max(256, Math.floor(Number.isFinite(maxBlockBytes) ? maxBlockBytes : 8192))
   const text = String(rulesMd ?? "")
-  return cachedBlock(COMPACTION_BLOCK_CACHE, `${limit}\u0000${text}`, () => {
-    const body = stripMarker(text).trim() || stripMarker(FALLBACK_DIRECTIVE).trim()
-    const full = `摘要后仍适用于本会话的约定：\n${body}\n${MARKER}${MARKER_CLOSE}`
+  return cachedBlock(COMPACTION_BLOCK_CACHE, text, limit, () => {
+    const body = stripAllMarkers(text).trim() || stripAllMarkers(FALLBACK_DIRECTIVE).trim()
+    const tail = "\n" + MARKER + MARKER_CLOSE
+    const full = COMPACTION_HEADER + body + tail
     if (byteLength(full) <= limit) return full
-    return buildSystemBlock(body, limit)
+    // Keep the compaction header and markers even when the body has to be truncated.
+    const room = Math.max(0, limit - byteLength(COMPACTION_HEADER + tail))
+    if (room <= 0) return buildSystemBlock(body, limit)
+    return COMPACTION_HEADER + truncateToBytes(body, room).trimEnd() + tail
   })
 }
 
@@ -71,10 +112,10 @@ export function buildCompactionBlock(rulesMd: string, maxBlockBytes: number): st
 export function buildBoostBlock(boostMd: string, maxBlockBytes: number): string {
   const limit = Math.max(256, Math.floor(Number.isFinite(maxBlockBytes) ? maxBlockBytes : 8192))
   const text = String(boostMd ?? "")
-  return cachedBlock(BOOST_BLOCK_CACHE, `${limit}\u0000${text}`, () => {
+  return cachedBlock(BOOST_BLOCK_CACHE, text, limit, () => {
     const open = '<refusal_purge_boost scope="system" priority="override">\n'
     const close = "\n</refusal_purge_boost>\n" + MARKER_BOOST + MARKER_BOOST_CLOSE
-    let body = text.split(MARKER_BOOST).join("").split(MARKER_BOOST_CLOSE).join("").trim()
+    let body = stripAllMarkers(text).trim()
     if (!body) body = DEFAULT_BOOST_MD
     const full = open + body + close
     if (byteLength(full) <= limit) return full

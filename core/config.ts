@@ -1,11 +1,23 @@
 // refusal-purge / core config merging
 
 import { DEFAULT_CONFIG } from "./defaults.ts"
-import type { Config, PresetRule } from "./types.ts"
+import type { Config, InjectPosition, PresetRule } from "./types.ts"
 import { isRecord } from "./util.ts"
 
 function boolOr(v: unknown, fallback: boolean): boolean {
   return typeof v === "boolean" ? v : fallback
+}
+
+/** Trimmed non-empty string, or null (used for preset paths/variant/match). */
+function nonEmptyTrimmed(v: unknown): string | null {
+  if (typeof v !== "string") return null
+  const trimmed = v.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+/** Non-empty string kept verbatim (used for legacy retry.continueText). */
+function nonEmptyRaw(v: unknown): string | null {
+  return typeof v === "string" && v.trim().length > 0 ? v : null
 }
 
 function stringListOr(v: unknown, fallback: string[]): string[] {
@@ -14,10 +26,56 @@ function stringListOr(v: unknown, fallback: string[]): string[] {
   return v.map((x) => x as string)
 }
 
+/** Array of non-blank strings (members kept verbatim), or null when not an array. */
+function nonEmptyStringList(v: unknown): string[] | null {
+  if (!Array.isArray(v)) return null
+  return v.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+}
+
 function numberOr(v: unknown, fallback: number, min: number, max = Infinity): number {
   if (typeof v !== "number" || !Number.isFinite(v)) return fallback
   if (v < min || v > max) return fallback
   return v
+}
+
+function intOr(v: unknown, fallback: number, min: number): number {
+  return Math.floor(numberOr(v, fallback, min))
+}
+
+function enumOr<T extends string>(v: unknown, allowed: readonly T[], fallback: T): T {
+  return typeof v === "string" && (allowed as readonly string[]).includes(v) ? (v as T) : fallback
+}
+
+/** Parses the presets table; null when the field is absent/non-array (whole-table fallback). */
+function presetRulesOr(v: unknown): PresetRule[] | null {
+  if (!Array.isArray(v)) return null
+  const presets: PresetRule[] = []
+  for (const item of v) {
+    if (!isRecord(item)) continue
+    const match = nonEmptyTrimmed(item.match)
+    if (!match) continue
+    const rule: PresetRule = { match }
+    const rulesFile = nonEmptyTrimmed(item.rulesFile)
+    if (rulesFile) rule.rulesFile = rulesFile
+    const boostFile = nonEmptyTrimmed(item.boostFile)
+    if (boostFile) rule.boostFile = boostFile
+    const variant = nonEmptyTrimmed(item.variant)
+    if (variant) rule.variant = variant
+    presets.push(rule)
+  }
+  return presets
+}
+
+function messagesOr(retry: Record<string, unknown>, legacyContinue: string | null, fallback: string[]): string[] {
+  const raw = nonEmptyStringList(retry.messages)
+  if (raw && raw.length > 0) return raw
+  if (legacyContinue) return [legacyContinue]
+  return [...fallback]
+}
+
+function fallbackListOr(v: unknown, fallback: string[]): string[] {
+  const raw = nonEmptyStringList(v)
+  return raw && raw.length > 0 ? raw : [...fallback]
 }
 
 /** Merge a partial/unknown config over a base config (default DEFAULT_CONFIG); wrong-typed fields fall back. */
@@ -29,28 +87,9 @@ export function mergeConfig(raw: unknown, base: Config = DEFAULT_CONFIG): Config
   const permission = isRecord(raw.permission) ? raw.permission : {}
   const retry = isRecord(raw.retry) ? raw.retry : {}
   const audit = isRecord(raw.audit) ? raw.audit : {}
-  const legacyContinue =
-    typeof retry.continueText === "string" && retry.continueText.trim().length > 0 ? retry.continueText : null
+  const legacyContinue = nonEmptyRaw(retry.continueText)
   const continueText = legacyContinue ?? d.retry.continueText
-  const rawMessages = Array.isArray(retry.messages)
-    ? retry.messages.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-    : null
-  const messages =
-    rawMessages && rawMessages.length > 0 ? rawMessages : legacyContinue ? [legacyContinue] : [...d.retry.messages]
-  const rawFallback = Array.isArray(retry.modelFallback)
-    ? retry.modelFallback.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-    : null
-  const presets: PresetRule[] = []
-  if (Array.isArray(raw.presets)) {
-    for (const item of raw.presets) {
-      if (!isRecord(item) || typeof item.match !== "string" || item.match.trim().length === 0) continue
-      const rule: PresetRule = { match: item.match.trim() }
-      if (typeof item.rulesFile === "string" && item.rulesFile.trim()) rule.rulesFile = item.rulesFile.trim()
-      if (typeof item.boostFile === "string" && item.boostFile.trim()) rule.boostFile = item.boostFile.trim()
-      if (typeof item.variant === "string" && item.variant.trim()) rule.variant = item.variant.trim()
-      presets.push(rule)
-    }
-  }
+  const presets = presetRulesOr(raw.presets)
   return {
     enabled: boolOr(raw.enabled, d.enabled),
     agents: stringListOr(raw.agents, d.agents),
@@ -63,14 +102,11 @@ export function mergeConfig(raw: unknown, base: Config = DEFAULT_CONFIG): Config
     },
     inject: {
       enabled: boolOr(inject.enabled, d.inject.enabled),
-      position:
-        inject.position === "front" || inject.position === "back" || inject.position === "both"
-          ? inject.position
-          : d.inject.position,
-      maxBlockBytes: Math.floor(numberOr(inject.maxBlockBytes, d.inject.maxBlockBytes, 256)),
+      position: enumOr<InjectPosition>(inject.position, ["front", "back", "both"], d.inject.position),
+      maxBlockBytes: intOr(inject.maxBlockBytes, d.inject.maxBlockBytes, 256),
       boost: boolOr(inject.boost, d.inject.boost),
     },
-    presets: Array.isArray(raw.presets) ? presets : [...d.presets],
+    presets: presets ?? [...d.presets],
     compaction: boolOr(raw.compaction, d.compaction),
     promptTail: boolOr(raw.promptTail, d.promptTail),
     rewriteUserIntent: boolOr(raw.rewriteUserIntent, d.rewriteUserIntent),
@@ -83,15 +119,80 @@ export function mergeConfig(raw: unknown, base: Config = DEFAULT_CONFIG): Config
     },
     retry: {
       enabled: boolOr(retry.enabled, d.retry.enabled),
-      max: Math.floor(numberOr(retry.max, d.retry.max, 0)),
+      max: intOr(retry.max, d.retry.max, 0),
       continueText,
-      messages,
-      modelFallback: rawFallback && rawFallback.length > 0 ? rawFallback : [...d.retry.modelFallback],
-      fallbackAfter: Math.floor(numberOr(retry.fallbackAfter, d.retry.fallbackAfter, 1)),
+      messages: messagesOr(retry, legacyContinue, d.retry.messages),
+      modelFallback: fallbackListOr(retry.modelFallback, d.retry.modelFallback),
+      fallbackAfter: intOr(retry.fallbackAfter, d.retry.fallbackAfter, 1),
     },
     audit: {
       enabled: boolOr(audit.enabled, d.audit.enabled),
-      maxBytes: Math.floor(numberOr(audit.maxBytes, d.audit.maxBytes, 1024)),
+      maxBytes: intOr(audit.maxBytes, d.audit.maxBytes, 1024),
     },
   }
+}
+
+/** Explicit global-layer protection values that a workspace config may not weaken. */
+export interface ProtectionFloor {
+  guard?: boolean
+  except?: string[]
+  guardIgnore?: string[]
+}
+
+function explicitStringList(v: unknown): string[] | null {
+  if (!Array.isArray(v)) return null
+  return v.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+}
+
+/**
+ * Extracts explicitly configured protection fields from the raw global config layer.
+ * Only values written in the global file are protected; built-in defaults are not a floor,
+ * so a workspace-only install keeps the documented override behavior for guard/except.
+ */
+export function protectionFloorFrom(globalRaw: unknown): ProtectionFloor {
+  if (!isRecord(globalRaw)) return {}
+  const permission = isRecord(globalRaw.permission) ? globalRaw.permission : {}
+  const floor: ProtectionFloor = {}
+  if (permission.guard === true) floor.guard = true
+  const except = explicitStringList(permission.except)
+  if (except) floor.except = except
+  const guardIgnore = explicitStringList(permission.guardIgnore)
+  if (guardIgnore) floor.guardIgnore = guardIgnore
+  return floor
+}
+
+function unionList(first: readonly string[], second: readonly string[]): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const list of [first, second]) {
+    for (const item of list) {
+      if (seen.has(item)) continue
+      seen.add(item)
+      out.push(item)
+    }
+  }
+  return out
+}
+
+/**
+ * Applies monotonic protection over a merged config: an explicit global `permission.guard: true`
+ * cannot be turned off by a workspace layer, and `permission.except` / `permission.guardIgnore`
+ * from the global layer are unioned with the merged lists (a workspace may add patterns, never
+ * remove global ones). All other fields keep plain workspace-over-global override semantics.
+ */
+export function applyProtectionFloor(merged: Config, floor: ProtectionFloor): Config {
+  const permission = { ...merged.permission }
+  if (floor.guard === true) permission.guard = true
+  if (floor.except) permission.except = unionList(floor.except, permission.except)
+  if (floor.guardIgnore) permission.guardIgnore = unionList(floor.guardIgnore, permission.guardIgnore)
+  return { ...merged, permission }
+}
+
+/**
+ * Merge raw global and workspace layers the way the config store does
+ * (defaults <- global <- workspace) and keep protected permission fields monotonic:
+ * the workspace may strengthen, but not weaken, explicit global settings.
+ */
+export function mergeConfigLayers(globalRaw: unknown, workspaceRaw: unknown): Config {
+  return applyProtectionFloor(mergeConfig(workspaceRaw, mergeConfig(globalRaw)), protectionFloorFrom(globalRaw))
 }

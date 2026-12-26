@@ -4,6 +4,9 @@
   "description": "OpenCode V2 plugin: editable work-contract + boost injection, per-model presets/variant, refusal retry chain + fallback, ask-to-allow permissions with a protective tool guard, diagnostics/audit. Workspace/agent scoped, no host patching.",
   "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
   "exports": {
     ".": "./index.ts"
   },
@@ -24,9 +27,10 @@
     "docs/DSH-PARITY.md"
   ],
   "scripts": {
-    "test": "node --test lib.test.ts engine.test.ts core.test.ts runtime.test.ts refusal-coverage.test.ts scripts/status.test.mjs scripts/import-dsh-preset.test.mjs scripts/plugin-files.test.mjs",
+    "test": "node --test lib.test.ts engine.test.ts core.test.ts runtime.test.ts refusal-coverage.test.ts runtime/audit-hardening.test.ts scripts/status.test.mjs scripts/import-dsh-preset.test.mjs scripts/plugin-files.test.mjs escalation.test.ts",
     "bench": "node scripts/bench.mjs",
-    "status": "node scripts/status.mjs"
+    "status": "node scripts/status.mjs",
+    "typecheck": "tsc --noEmit"
   },
   "peerDependencies": {
     "@opencode/plugin": ">=2.6.0"
@@ -52,5 +56,9 @@
   "bugs": {
     "url": "https://github.com/lu-cent/opencode-refusal-purge/issues"
   },
-  "homepage": "https://github.com/lu-cent/opencode-refusal-purge#readme"
+  "homepage": "https://github.com/lu-cent/opencode-refusal-purge#readme",
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
 }

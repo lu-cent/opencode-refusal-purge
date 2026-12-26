@@ -10,9 +10,16 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: "24"
+      - run: npm install --no-audit --no-fund
+      - run: npm run typecheck
       - run: npm test
+      - name: Verify npm tarball contents
+        run: |
+          npm pack --dry-run --json > pack.json
+          node -e 'const fs=require("node:fs");const files=JSON.parse(fs.readFileSync("pack.json","utf8"))[0].files.map((f)=>f.path);const required=["index.ts","engine.ts","lib.ts","package.json","core","runtime","examples","scripts","README.md","README.en.md","CHANGELOG.md","LICENSE","THIRD_PARTY_NOTICES.md","docs/DSH-PARITY.md","docs/assets"];const missing=required.filter((name)=>!files.some((p)=>p===name||p.startsWith(name+"/")));if(missing.length){console.error("Missing from npm tarball: "+missing.join(", "));process.exit(1)}console.log("npm tarball OK ("+files.length+" files)")'

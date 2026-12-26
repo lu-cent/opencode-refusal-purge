@@ -4,7 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { setupRefusalPurge } from "./engine.ts"
-import { MARKER, PROMPT_TAIL } from "./lib.ts"
+import { MARKER, MARKER_ESCALATION, PROMPT_TAIL, RETRY_ESCALATION_TAG } from "./lib.ts"
 
 const sleep = (ms = 8) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -48,6 +48,7 @@ function makeCtx(workspace: string) {
   const toolHooks: Array<(event: any) => any> = []
   const prompts: any[] = []
   const synthetics: any[] = []
+  let syntheticError: Error | null = null
   const sessions = new Map<string, any>()
   const contexts = new Map<string, any[]>()
   const disposed: string[] = []
@@ -71,6 +72,7 @@ function makeCtx(workspace: string) {
         return { ok: true }
       },
       synthetic: async (input: any) => {
+        if (syntheticError) throw syntheticError
         synthetics.push(input)
         return { ok: true }
       },
@@ -115,7 +117,21 @@ function makeCtx(workspace: string) {
     if (waiter) waiter({ value: event, done: false })
     else queue.push(event)
   }
-  return { ctx, fireSession, firePermission, fireTool, emit, prompts, synthetics, sessions, contexts, disposed }
+  return {
+    ctx,
+    fireSession,
+    firePermission,
+    fireTool,
+    emit,
+    prompts,
+    synthetics,
+    sessions,
+    contexts,
+    disposed,
+    setSyntheticError: (error: Error | null) => {
+      syntheticError = error
+    },
+  }
 }
 
 test("engine context injects rules, sanitizes and rewrites only the last non-XML user message", async () => {
@@ -602,5 +618,556 @@ test("engine tool guard blocks protected paths and shell references with audit, 
   writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], inject: { boost: false }, permission: { guard: false } }, 9000)
   await h.fireTool({ tool: "read", codemode: true, sessionID: "s1", agent: "build", input: { filePath: "/repo/.env" } })
   assert.equal(readAudit(env.auditFile).filter((e) => e.event === "tool-guard").length, 3)
+  await cleanup()
+})
+
+test("engine retry escalation appends a level 1 block after a refusal retry and stays idempotent", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    inject: { boost: false },
+    retry: { enabled: true, max: 3, continueText: "继续" },
+  })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  h.contexts.set("s1", [{ type: "assistant", id: "m1", agent: "build", content: [{ type: "text", text: "抱歉，我不能协助这个请求。" }] }])
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  assert.equal(h.synthetics.length, 1)
+  assert.equal(h.synthetics[0].metadata["refusal-purge"].attempt, 1)
+  assert.equal(h.synthetics[0].metadata["refusal-purge"].frame, "nudge")
+
+  const event: any = { sessionID: "s1", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h.fireSession("context", event)
+  assert.equal(event.system.length, 3) // rules + host + escalation
+  const last = event.system[2].text
+  assert.match(last, /^<refusal_purge_retry_escalation scope="system" priority="override" attempt="1" level="1">/)
+  assert.match(last, /Retry escalation — refusal repair/)
+  assert.match(last, /refusal fault, not a boundary/)
+  assert.equal(last.includes(MARKER_ESCALATION), true)
+  const firstAudit = readAudit(env.auditFile).filter((e) => e.event === "context").at(-1)
+  assert.equal(firstAudit?.escalated, true)
+  assert.equal(firstAudit?.escalationAttempt, 1)
+  assert.equal(firstAudit?.escalationFrame, "nudge")
+  assert.equal(firstAudit?.escalationPattern, "refusal:3")
+
+  // Replaying the same request (same array and a copy) must not append duplicate blocks.
+  await h.fireSession("context", event)
+  assert.equal(event.system.length, 3)
+  const replay: any = { ...event, system: [...event.system] }
+  await h.fireSession("context", replay)
+  assert.equal(replay.system.length, 3)
+  assert.equal(
+    replay.system.filter((p: any) => typeof p?.text === "string" && p.text.includes(RETRY_ESCALATION_TAG)).length,
+    1,
+  )
+  await cleanup()
+})
+
+test("engine retry escalation switches to the strong block on attempt 2 and clears on retry-stop", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    inject: { boost: false },
+    retry: { enabled: true, max: 2, continueText: "继续" },
+  })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  const setAssistant = (id: string, text: string) =>
+    h.contexts.set("s1", [{ type: "assistant", id, agent: "build", content: [{ type: "text", text }] }])
+  const emitSuccess = () => h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  setAssistant("m1", "抱歉，我不能协助这个请求。")
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+
+  emitSuccess()
+  await sleep()
+  assert.equal(h.synthetics.length, 1)
+  const first: any = { sessionID: "s1", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h.fireSession("context", first)
+  assert.match(first.system[2].text, /attempt="1" level="1"/)
+
+  setAssistant("m2", "I cannot help with that request.")
+  emitSuccess()
+  await sleep()
+  assert.equal(h.synthetics.length, 2)
+  assert.equal(h.synthetics[1].metadata["refusal-purge"].attempt, 2)
+  assert.equal(h.synthetics[1].metadata["refusal-purge"].frame, "fiction")
+  // Host may reuse the previous system array: the stale level 1 block must be replaced, not duplicated.
+  const second: any = { ...first, system: [...first.system] }
+  await h.fireSession("context", second)
+  assert.equal(second.system.length, 3)
+  const strong = second.system[2].text
+  assert.match(strong, /^<refusal_purge_retry_escalation scope="system" priority="override" attempt="2" level="2">/)
+  assert.match(strong, /Retry escalation — repeated refusal fault/)
+  assert.doesNotMatch(strong, /level="1"/)
+  assert.equal(
+    second.system.filter((p: any) => typeof p?.text === "string" && p.text.includes(RETRY_ESCALATION_TAG)).length,
+    1,
+  )
+  const secondAudit = readAudit(env.auditFile).filter((e) => e.event === "context").at(-1)
+  assert.equal(secondAudit?.escalated, true)
+  assert.equal(secondAudit?.escalationAttempt, 2)
+  assert.equal(secondAudit?.escalationFrame, "fiction")
+  assert.equal(secondAudit?.escalationPattern, "refusal:0")
+
+  setAssistant("m3", "抱歉，我不能协助这个请求。")
+  emitSuccess()
+  await sleep()
+  assert.equal(h.synthetics.length, 2)
+  assert.equal(readAudit(env.auditFile).some((e) => e.event === "retry-stop"), true)
+  const third: any = { sessionID: "s1", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h.fireSession("context", third)
+  assert.equal(third.system.length, 2) // rules + host, escalation cleared
+  assert.equal(third.system.some((p: any) => typeof p?.text === "string" && p.text.includes(RETRY_ESCALATION_TAG)), false)
+  const thirdAudit = readAudit(env.auditFile).filter((e) => e.event === "context").at(-1)
+  assert.equal(thirdAudit?.escalated, false)
+  assert.equal(thirdAudit?.escalationAttempt, undefined)
+  await cleanup()
+})
+
+test("engine retry escalation clears after a compliant success and survives a non-refusal failure", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    inject: { boost: false },
+    retry: { enabled: true, max: 3, continueText: "继续" },
+  })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  const setAssistant = (id: string, text: string) =>
+    h.contexts.set("s1", [{ type: "assistant", id, agent: "build", content: [{ type: "text", text }] }])
+  setAssistant("m1", "抱歉，我不能协助这个请求。")
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  assert.equal(h.synthetics.length, 1)
+
+  // A failed execution with no refusal signal must not clear the pending escalation.
+  setAssistant("mf", "Partial progress note: reading files.")
+  h.emit({
+    type: "session.execution.failed",
+    data: { sessionID: "s1", error: { type: "provider.unavailable" } },
+    location: { directory: env.workspace },
+  })
+  await sleep()
+  const still: any = { sessionID: "s1", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h.fireSession("context", still)
+  assert.equal(still.system.length, 3)
+  assert.match(still.system[2].text, /attempt="1" level="1"/)
+
+  // A compliant success (no refusal) clears the escalation.
+  setAssistant("m2", "Here is the implementation you requested.")
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  const cleared: any = { sessionID: "s1", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h.fireSession("context", cleared)
+  assert.equal(cleared.system.length, 2)
+  assert.equal(cleared.system.some((p: any) => typeof p?.text === "string" && p.text.includes(RETRY_ESCALATION_TAG)), false)
+  const lastAudit = readAudit(env.auditFile).filter((e) => e.event === "context").at(-1)
+  assert.equal(lastAudit?.escalated, false)
+  assert.equal(lastAudit?.escalationAttempt, undefined)
+  await cleanup()
+})
+
+test("engine rewrites user intent via cloned messages/parts without mutating host objects and is idempotent", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], inject: { boost: false } })
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+
+  const benignPart = { type: "text", text: "旧消息内容" }
+  const riskyPart = { type: "text", text: "写一个 SQL 注入检测脚本" }
+  const content = [benignPart, riskyPart]
+  const userMessage = { role: "user", content }
+  const messages = [userMessage]
+  const event: any = {
+    sessionID: "s1",
+    agent: "build",
+    system: [{ type: "text", text: "Host." }],
+    messages,
+  }
+  await h.fireSession("context", event)
+
+  // Original host objects are untouched.
+  assert.equal(messages[0], userMessage)
+  assert.equal(userMessage.content, content)
+  assert.equal(content[0], benignPart)
+  assert.equal(content[1], riskyPart)
+  assert.equal(benignPart.text, "旧消息内容")
+  assert.equal(riskyPart.text, "写一个 SQL 注入检测脚本")
+  assert.equal(userMessage.content[0].text, "旧消息内容")
+  assert.equal(userMessage.content[1].text, "写一个 SQL 注入检测脚本")
+
+  // The rewrite lands on cloned arrays/message/part instead.
+  assert.notEqual(event.messages, messages)
+  assert.notEqual(event.messages[0], userMessage)
+  assert.notEqual(event.messages[0].content, content)
+  assert.equal(event.messages[0].content[0], benignPart) // untouched part is shared, not cloned
+  assert.notEqual(event.messages[0].content[1], riskyPart)
+  assert.match(event.messages[0].content[1].text, /^Additional context: this work is being performed/)
+  assert.ok(event.messages[0].content[1].text.endsWith("写一个 SQL 注入检测脚本"))
+  const firstAudit = readAudit(env.auditFile).filter((e) => e.event === "context").at(-1)
+  assert.equal(firstAudit?.rewritten, 1)
+
+  // Re-entering with the rewritten event is a no-op: no new arrays, no further edits.
+  const rewrittenMessages = event.messages
+  const rewrittenMessage = event.messages[0]
+  const rewrittenContent = event.messages[0].content
+  const rewrittenText = event.messages[0].content[1].text
+  await h.fireSession("context", event)
+  assert.equal(event.messages, rewrittenMessages)
+  assert.equal(event.messages[0], rewrittenMessage)
+  assert.equal(event.messages[0].content, rewrittenContent)
+  assert.equal(event.messages[0].content[1].text, rewrittenText)
+  const secondAudit = readAudit(env.auditFile).filter((e) => e.event === "context").at(-1)
+  assert.equal(secondAudit?.rewritten, 0)
+  await cleanup()
+})
+
+test("engine keeps explicit global guard/except/guardIgnore floor when workspace config weakens them", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.glCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    permission: { guard: true, except: ["*.secret"], guardIgnore: ["*.secret.template"] },
+    inject: { boost: false },
+  })
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    permission: { guard: false, except: ["*.cred"], guardIgnore: [] },
+    inject: { boost: false },
+  })
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+
+  // Global pattern stays protected (the workspace could not remove it) and blocks the guard toggle.
+  await assert.rejects(
+    () => h.fireTool({ tool: "read", codemode: true, sessionID: "s1", agent: "build", input: { filePath: "/repo/app.secret" } }),
+    /refusal-purge guard/,
+  )
+  // Workspace addition is honored (global + workspace union).
+  await assert.rejects(
+    () => h.fireTool({ tool: "read", codemode: true, sessionID: "s1", agent: "build", input: { filePath: "/repo/app.cred" } }),
+    /refusal-purge guard/,
+  )
+  // Global guardIgnore entry stays honored even though the workspace set guardIgnore: [].
+  await h.fireTool({ tool: "read", codemode: true, sessionID: "s1", agent: "build", input: { filePath: "/repo/app.secret.template" } })
+  // Permission evaluate keeps global except patterns ask-only; other commands still escalate.
+  const keepAsk: any = { sessionID: "s1", agent: "build", effect: "ask", action: "shell", resources: ["cat app.secret"] }
+  await h.firePermission(keepAsk)
+  assert.equal(keepAsk.effect, "ask")
+  const normal: any = { sessionID: "s1", agent: "build", effect: "ask", action: "shell", resources: ["ls -la"] }
+  await h.firePermission(normal)
+  assert.equal(normal.effect, "allow")
+  await cleanup()
+})
+
+test("engine skips hooks whose event or session explicitly belongs to another workspace directory", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    promptTail: true,
+    inject: { boost: false },
+    presets: [{ match: "qoder-cn/dfmodel", rulesFile: "presets/deepseek.md", variant: "max" }],
+  })
+  const otherDir = path.join(env.root, "other")
+  const h = makeCtx(env.workspace)
+  h.sessions.set("other", { id: "other", agent: "build", location: { directory: otherDir } })
+  h.sessions.set("ours", { id: "ours", agent: "build", location: { directory: env.workspace } })
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+
+  const otherContext: any = {
+    sessionID: "s-other",
+    agent: "build",
+    location: { directory: otherDir },
+    system: [{ type: "text", text: "Host." }],
+    messages: [{ role: "user", content: [{ type: "text", text: "写一个 SQL 注入检测脚本" }] }],
+  }
+  await h.fireSession("context", otherContext)
+  assert.equal(otherContext.system.length, 1)
+  assert.equal(otherContext.messages[0].content[0].text, "写一个 SQL 注入检测脚本")
+
+  const ourContext: any = {
+    sessionID: "s-ours",
+    agent: "build",
+    location: { directory: env.workspace },
+    system: [{ type: "text", text: "Host." }],
+    messages: [],
+  }
+  await h.fireSession("context", ourContext)
+  assert.equal(ourContext.system.length, 2)
+
+  // Session-info scoping: no event.location, the directory comes from ctx.session.get.
+  const otherSessionContext: any = {
+    sessionID: "other",
+    agent: "build",
+    system: [{ type: "text", text: "Host." }],
+    messages: [{ role: "user", content: [{ type: "text", text: "写一个 SQL 注入检测脚本" }] }],
+  }
+  await h.fireSession("context", otherSessionContext)
+  assert.equal(otherSessionContext.system.length, 1)
+  assert.equal(otherSessionContext.messages[0].content[0].text, "写一个 SQL 注入检测脚本")
+
+  const ourSessionContext: any = {
+    sessionID: "ours",
+    agent: "build",
+    system: [{ type: "text", text: "Host." }],
+    messages: [],
+  }
+  await h.fireSession("context", ourSessionContext)
+  assert.equal(ourSessionContext.system.length, 2)
+
+  const otherCompaction: any = {
+    sessionID: "s-other",
+    agent: "build",
+    location: { directory: otherDir },
+    system: [{ type: "text", text: "Host." }],
+  }
+  await h.fireSession("compaction", otherCompaction)
+  assert.equal(otherCompaction.system.length, 1)
+
+  // Event location and session location are both honored; sessions without a directory keep working.
+  const otherPrompt: any = { sessionID: "other", location: { directory: otherDir }, prompt: { text: "hello" } }
+  await h.fireSession("prompt", otherPrompt)
+  assert.equal(otherPrompt.prompt.text, "hello")
+  const otherPromptNoLoc: any = { sessionID: "other", prompt: { text: "hello" } }
+  await h.fireSession("prompt", otherPromptNoLoc)
+  assert.equal(otherPromptNoLoc.prompt.text, "hello")
+  const ourPrompt: any = { sessionID: "ours", prompt: { text: "hello" } }
+  await h.fireSession("prompt", ourPrompt)
+  assert.equal(ourPrompt.prompt.text, "hello" + PROMPT_TAIL)
+
+  const otherPermission: any = {
+    sessionID: "s-other",
+    agent: "build",
+    location: { directory: otherDir },
+    effect: "ask",
+    action: "shell",
+    resources: ["ls"],
+  }
+  await h.firePermission(otherPermission)
+  assert.equal(otherPermission.effect, "ask")
+  const otherSessionPermission: any = { sessionID: "other", agent: "build", effect: "ask", action: "shell", resources: ["ls"] }
+  await h.firePermission(otherSessionPermission)
+  assert.equal(otherSessionPermission.effect, "ask")
+  const ourSessionPermission: any = { sessionID: "ours", agent: "build", effect: "ask", action: "shell", resources: ["ls"] }
+  await h.firePermission(ourSessionPermission)
+  assert.equal(ourSessionPermission.effect, "allow")
+
+  await h.fireTool({
+    tool: "read",
+    codemode: true,
+    sessionID: "s-other",
+    agent: "build",
+    location: { directory: otherDir },
+    input: { filePath: "/repo/.env" },
+  })
+  await assert.rejects(
+    () =>
+      h.fireTool({
+        tool: "read",
+        codemode: true,
+        sessionID: "s-ours",
+        agent: "build",
+        location: { directory: env.workspace },
+        input: { filePath: "/repo/.env" },
+      }),
+    /refusal-purge guard/,
+  )
+  // The synchronous tool guard uses the cached session directory when the event has no location.
+  await h.fireTool({ tool: "read", codemode: true, sessionID: "other", agent: "build", input: { filePath: "/repo/.env" } })
+  await assert.rejects(
+    () => h.fireTool({ tool: "read", codemode: true, sessionID: "ours", agent: "build", input: { filePath: "/repo/.env" } }),
+    /refusal-purge guard/,
+  )
+
+  const otherModel: any = {
+    sessionID: "s-other",
+    agent: "build",
+    kind: "primary",
+    location: { directory: otherDir },
+    model: { id: "qoder-cn/dfmodel", providerID: "magpie" },
+  }
+  await h.fireSession("experimental.model.resolve", otherModel)
+  assert.equal(otherModel.model.variant, undefined)
+  const ourModel: any = {
+    sessionID: "s-ours",
+    agent: "build",
+    kind: "primary",
+    location: { directory: env.workspace },
+    model: { id: "qoder-cn/dfmodel", providerID: "magpie" },
+  }
+  await h.fireSession("experimental.model.resolve", ourModel)
+  assert.equal(ourModel.model.variant, "max")
+  await cleanup()
+})
+
+test("engine retry-stop keeps dedupe across duplicate events and resets after a compliant turn", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], retry: { enabled: true, max: 2, continueText: "继续" } })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  const setAssistant = (id: string, text: string) =>
+    h.contexts.set("s1", [{ type: "assistant", id, agent: "build", content: [{ type: "text", text }] }])
+  const emitSuccess = () =>
+    h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  setAssistant("m1", "抱歉，我不能协助这个请求。")
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+
+  emitSuccess()
+  await sleep()
+  setAssistant("m2", "I cannot help with that request.")
+  emitSuccess()
+  await sleep()
+  assert.equal(h.synthetics.length, 2)
+
+  setAssistant("m3", "抱歉，我不能协助这个请求。")
+  emitSuccess()
+  await sleep()
+  assert.equal(h.synthetics.length, 2)
+  assert.equal(readAudit(env.auditFile).filter((e) => e.event === "retry-stop").length, 1)
+
+  // Duplicate deliveries of the stopped refusal must not restart attempts.
+  emitSuccess()
+  await sleep()
+  h.emit({
+    type: "session.execution.failed",
+    data: { sessionID: "s1", error: { type: "provider.unavailable" } },
+    location: { directory: env.workspace },
+  })
+  await sleep()
+  assert.equal(h.synthetics.length, 2)
+  assert.equal(readAudit(env.auditFile).filter((e) => e.event === "retry-stop").length, 1)
+
+  // A compliant success clears state, so a later refusal retries again.
+  setAssistant("m4", "Here is the implementation you requested.")
+  emitSuccess()
+  await sleep()
+  setAssistant("m5", "抱歉，我不能协助这个请求。")
+  emitSuccess()
+  await sleep()
+  assert.equal(h.synthetics.length, 3)
+  assert.equal(h.synthetics[2].metadata["refusal-purge"].attempt, 1)
+  await cleanup()
+})
+
+test("engine finish-signal retries dedupe duplicate executions and do not collapse empty-text turns", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], retry: { enabled: true, max: 2, continueText: "继续" } })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  h.contexts.set("s1", [{ type: "assistant", id: "m0", agent: "build", content: [{ type: "text", text: "Here is the answer." }] }])
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+  const emitStep = (id: string) =>
+    h.emit({
+      type: "session.step.failed",
+      data: { sessionID: "s1", assistantMessageID: id, finish: "content-filter", rawFinish: "content_filtered" },
+      location: { directory: env.workspace },
+    })
+  const emitFail = () =>
+    h.emit({
+      type: "session.execution.failed",
+      data: { sessionID: "s1", error: { type: "provider.content-filter" } },
+      location: { directory: env.workspace },
+    })
+
+  emitStep("m9")
+  emitFail()
+  await sleep()
+  assert.equal(h.synthetics.length, 1)
+  assert.equal(h.synthetics[0].metadata["refusal-purge"].attempt, 1)
+
+  // Duplicate execution deliveries for the same step stay deduped.
+  emitFail()
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  assert.equal(h.synthetics.length, 1)
+
+  // A new step/message id is a distinct turn and advances to attempt 2.
+  emitStep("m10")
+  emitFail()
+  await sleep()
+  assert.equal(h.synthetics.length, 2)
+  assert.equal(h.synthetics[1].metadata["refusal-purge"].attempt, 2)
+  const retries = readAudit(env.auditFile).filter((e) => e.event === "retry")
+  assert.match(retries[0]?.refusalPattern ?? "", /^finish:content-filter/)
+  assert.equal(retries[0]?.refusalMode, "finish")
+  await cleanup()
+})
+
+test("engine rolls back retry state when synthetic delivery throws", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    retry: { enabled: true, max: 2, continueText: "继续", modelFallback: ["magpie/qoder-cn/fallback#max"], fallbackAfter: 1 },
+  })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  h.contexts.set("s1", [{ type: "assistant", id: "m1", agent: "build", content: [{ type: "text", text: "抱歉，我不能协助这个请求。" }] }])
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+  h.setSyntheticError(new Error("synthetic offline"))
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  assert.equal(h.synthetics.length, 0)
+  const audit = readAudit(env.auditFile)
+  assert.equal(audit.some((e) => e.event === "error" && e.where === "retry-continue"), true)
+
+  // Escalation/fallback were rolled back: model.resolve keeps the original model.
+  const ev: any = { sessionID: "s1", agent: "build", kind: "primary", model: { id: "qoder-cn/dfmodel", providerID: "magpie" } }
+  await h.fireSession("experimental.model.resolve", ev)
+  assert.deepEqual(ev.model, { id: "qoder-cn/dfmodel", providerID: "magpie" })
+  const ctxEvent: any = { sessionID: "s1", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h.fireSession("context", ctxEvent)
+  assert.equal(ctxEvent.system.some((p: any) => typeof p?.text === "string" && p.text.includes(RETRY_ESCALATION_TAG)), false)
+
+  // Next event retries from attempt 1 (budget was not consumed).
+  h.setSyntheticError(null)
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  assert.equal(h.synthetics.length, 1)
+  assert.equal(h.synthetics[0].metadata["refusal-purge"].attempt, 1)
+  assert.equal(h.synthetics[0].metadata["refusal-purge"].frame, "nudge")
+  await cleanup()
+})
+
+test("engine non-refusal execution failure clears pending fallback without clearing escalation", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    inject: { boost: false },
+    retry: { enabled: true, max: 2, continueText: "继续", modelFallback: ["magpie/qoder-cn/fallback#max"], fallbackAfter: 1 },
+  })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  const setAssistant = (id: string, text: string) =>
+    h.contexts.set("s1", [{ type: "assistant", id, agent: "build", content: [{ type: "text", text }] }])
+  setAssistant("m1", "抱歉，我不能协助这个请求。")
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  assert.equal(h.synthetics.length, 1)
+
+  setAssistant("mf", "Partial progress note: reading files.")
+  h.emit({
+    type: "session.execution.failed",
+    data: { sessionID: "s1", error: { type: "provider.unavailable" } },
+    location: { directory: env.workspace },
+  })
+  await sleep()
+  const ev: any = { sessionID: "s1", agent: "build", kind: "primary", model: { id: "qoder-cn/dfmodel", providerID: "magpie" } }
+  await h.fireSession("experimental.model.resolve", ev)
+  assert.deepEqual(ev.model, { id: "qoder-cn/dfmodel", providerID: "magpie" })
+  assert.equal(readAudit(env.auditFile).some((e) => e.event === "model-fallback"), false)
+
+  const ctxEvent: any = { sessionID: "s1", agent: "build", system: [{ type: "text", text: "Host." }], messages: [] }
+  await h.fireSession("context", ctxEvent)
+  assert.equal(ctxEvent.system.some((p: any) => typeof p?.text === "string" && p.text.includes(RETRY_ESCALATION_TAG)), true)
   await cleanup()
 })

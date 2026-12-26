@@ -54,7 +54,7 @@ export function parseModelRef(spec: string): ModelRefLike | null {
   if (!raw) return null
   const slash = raw.indexOf("/")
   if (slash <= 0 || slash === raw.length - 1) return null
-  const providerID = raw.slice(0, slash)
+  const providerID = raw.slice(0, slash).trim()
   let rest = raw.slice(slash + 1)
   let variant: string | undefined
   const hash = rest.lastIndexOf("#")
@@ -63,6 +63,6 @@ export function parseModelRef(spec: string): ModelRefLike | null {
     rest = rest.slice(0, hash)
   }
   const id = rest.trim()
-  if (!providerID.trim() || !id) return null
+  if (!providerID || !id) return null
   return variant ? { id, providerID, variant } : { id, providerID }
 }

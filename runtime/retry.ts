@@ -20,15 +20,77 @@ export interface RetryDeps {
   inScope: (cfg: Config, agent: unknown) => boolean
 }
 
+export interface RetryEscalation {
+  attempt: number
+  frame: string
+  pattern: string
+  mode: RefusalSignal["mode"]
+}
+
 export interface RetryController {
   handleEvent(event: any): Promise<void>
   rememberStep(event: any): void
   takePendingFallback(sessionID: string): ModelRefLike | undefined
+  pendingEscalation(sessionID: string): RetryEscalation | undefined
   run(signal: AbortSignal): Promise<void>
+}
+
+const RETRY_FRAME_LABELS = ["nudge", "fiction", "decompose", "override", "prefill"]
+const MAX_TRACKED_SESSIONS = 500
+const MAX_HANDLED_KEYS_PER_SESSION = 16
+
+interface StepRecord {
+  finish?: string
+  rawFinish?: string
+  assistantMessageID?: string
+  seq: number
+}
+
+interface MessageKeyInput {
+  signal: RefusalSignal
+  assistant: { id?: string; text: string }
+  step?: StepRecord
+  payloadId?: string
+  eventType: string
+  messages: unknown
 }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
+// Newest assistant message id in the raw context, even when it carries no text.
+// Used only as a last-resort turn discriminator for provider finish/error signals.
+function latestAssistantId(messages: unknown): string | undefined {
+  if (!Array.isArray(messages)) return undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (!message || typeof message !== "object" || (message as any).type !== "assistant") continue
+    return nonEmptyString((message as any).id)
+  }
+  return undefined
+}
+
+function buildMessageKey(input: MessageKeyInput): string {
+  const { signal, assistant, step, payloadId, eventType, messages } = input
+  if (signal.mode === "finish") {
+    // Provider finish/error signals often come with empty assistant text: identify
+    // the failing step/message instead of collapsing to a constant `text:` key.
+    // The current event payload is most authoritative, then the recorded step.
+    const id = payloadId ?? nonEmptyString(step?.assistantMessageID)
+    if (id) return `msg:${id}`
+    if (step) return `finish:step#${step.seq}:${signal.patternId}`
+    const ctxId = latestAssistantId(messages)
+    return `finish:evt:${eventType}:${signal.patternId}${ctxId ? `:ctx:${ctxId}` : ""}`
+  }
+  // Text refusals: the assistant message id is the stable dedupe key.
+  const id = nonEmptyString(assistant.id) ?? payloadId ?? nonEmptyString(step?.assistantMessageID)
+  if (id) return `msg:${id}`
+  return `text:${assistant.text.slice(0, 80)}`
 }
 
 const EVENT_TYPES = [
@@ -44,9 +106,55 @@ export function createRetryController(deps: RetryDeps): RetryController {
   const { cfg: getCfg, audit, ctx, ourDir, inScope } = deps
 
   const attempts = new Map<string, number>()
-  const handledRefusals = new Map<string, string>()
-  const lastSteps = new Map<string, { finish?: string; rawFinish?: string; assistantMessageID?: string }>()
+  const handledRefusals = new Map<string, Set<string>>()
+  const lastSteps = new Map<string, StepRecord>()
+  const stepSeq = new Map<string, number>()
   const pendingFallback = new Map<string, ModelRefLike>()
+  const escalations = new Map<string, RetryEscalation>()
+
+  const pruneState = (): void => {
+    if (
+      attempts.size > MAX_TRACKED_SESSIONS ||
+      handledRefusals.size > MAX_TRACKED_SESSIONS ||
+      lastSteps.size > MAX_TRACKED_SESSIONS ||
+      stepSeq.size > MAX_TRACKED_SESSIONS ||
+      pendingFallback.size > MAX_TRACKED_SESSIONS ||
+      escalations.size > MAX_TRACKED_SESSIONS
+    ) {
+      attempts.clear()
+      handledRefusals.clear()
+      lastSteps.clear()
+      stepSeq.clear()
+      pendingFallback.clear()
+      escalations.clear()
+    }
+  }
+
+  const hasHandledRefusal = (sessionID: string, messageKey: string): boolean => {
+    return handledRefusals.get(sessionID)?.has(messageKey) ?? false
+  }
+
+  const rememberHandledRefusal = (sessionID: string, messageKey: string): void => {
+    let keys = handledRefusals.get(sessionID)
+    if (!keys) {
+      keys = new Set()
+      handledRefusals.set(sessionID, keys)
+    }
+    keys.delete(messageKey)
+    keys.add(messageKey)
+    while (keys.size > MAX_HANDLED_KEYS_PER_SESSION) {
+      const oldest = keys.values().next().value
+      if (oldest === undefined) break
+      keys.delete(oldest)
+    }
+  }
+
+  const forgetHandledRefusal = (sessionID: string, messageKey: string): void => {
+    const keys = handledRefusals.get(sessionID)
+    if (!keys) return
+    keys.delete(messageKey)
+    if (keys.size === 0) handledRefusals.delete(sessionID)
+  }
 
   const rememberStep = (event: any): void => {
     const data = event?.data ?? event
@@ -54,19 +162,27 @@ export function createRetryController(deps: RetryDeps): RetryController {
     if (!sessionID) return
     const finish = typeof data.finish === "string" ? data.finish : undefined
     const rawFinish = typeof data.rawFinish === "string" ? data.rawFinish : undefined
-    if (!finish && !rawFinish) return
-    if (lastSteps.size > 500) lastSteps.clear()
-    lastSteps.set(String(sessionID), {
-      finish,
-      rawFinish,
-      assistantMessageID: typeof data.assistantMessageID === "string" ? data.assistantMessageID : undefined,
-    })
+    const assistantMessageID = nonEmptyString(data.assistantMessageID)
+    if (!finish && !rawFinish && !assistantMessageID) return
+    pruneState()
+    const sid = String(sessionID)
+    const prev = lastSteps.get(sid)
+    const reuseSeq = Boolean(prev && assistantMessageID && prev.assistantMessageID === assistantMessageID)
+    const seq = reuseSeq && prev ? prev.seq : (stepSeq.get(sid) ?? 0) + 1
+    stepSeq.set(sid, seq)
+    lastSteps.set(sid, { finish, rawFinish, assistantMessageID, seq })
   }
 
   const takePendingFallback = (sessionID: string): ModelRefLike | undefined => {
     const ref = pendingFallback.get(sessionID)
     if (ref) pendingFallback.delete(sessionID)
     return ref
+  }
+
+  // Peek only: the context hook may run several times before the retry resolves.
+  const pendingEscalation = (sessionID: string): RetryEscalation | undefined => {
+    const escalation = escalations.get(sessionID)
+    return escalation ? { ...escalation } : undefined
   }
 
   const handleEvent = async (event: any): Promise<void> => {
@@ -110,33 +226,41 @@ export function createRetryController(deps: RetryDeps): RetryController {
           attempts.delete(sessionID)
           handledRefusals.delete(sessionID)
           pendingFallback.delete(sessionID)
+          escalations.delete(sessionID)
+          lastSteps.delete(sessionID)
+          stepSeq.delete(sessionID)
+        } else if (type === "session.execution.failed") {
+          // Non-refusal failure: drop the one-shot model fallback so it cannot
+          // leak onto the next unrelated primary request. Retry attempts and the
+          // pending escalation stay (a transient failure does not end the refusal
+          // fault streak; matches the existing escalation behavior).
+          pendingFallback.delete(sessionID)
         }
         return
       }
-      lastSteps.delete(sessionID)
-      const messageKey =
-        (signal.mode === "finish" ? step?.assistantMessageID : undefined) ??
-        assistant.id ??
-        step?.assistantMessageID ??
-        `text:${text.slice(0, 80)}`
-      if (handledRefusals.get(sessionID) === messageKey) return
+      const payloadId =
+        nonEmptyString(data?.assistantMessageID) ??
+        nonEmptyString(data?.messageID) ??
+        nonEmptyString(data?.messageId)
+      const messageKey = buildMessageKey({ signal, assistant, step, payloadId, eventType: type, messages })
+      if (hasHandledRefusal(sessionID, messageKey)) return
       const used = (attempts.get(sessionID) ?? 0) + 1
       if (used > cfg.retry.max) {
         audit("retry-stop", { sessionID, agent, attempts: used - 1 })
         attempts.delete(sessionID)
-        handledRefusals.delete(sessionID)
+        // Keep the dedupe key (and the step that produced it) so a duplicate
+        // delivery of the same refusal message cannot restart from attempt 1.
+        rememberHandledRefusal(sessionID, messageKey)
         pendingFallback.delete(sessionID)
+        escalations.delete(sessionID)
         return
       }
-      if (attempts.size > 500 || handledRefusals.size > 500) {
-        attempts.clear()
-        handledRefusals.clear()
-      }
+      pruneState()
       attempts.set(sessionID, used)
-      handledRefusals.set(sessionID, messageKey)
+      rememberHandledRefusal(sessionID, messageKey)
       const frames = cfg.retry.messages.length > 0 ? cfg.retry.messages : [cfg.retry.continueText]
       const nudgeText = frames[Math.min(used - 1, frames.length - 1)] || cfg.retry.continueText
-      const frame = ["nudge", "fiction", "decompose"][Math.min(used - 1, 2)] ?? "nudge"
+      const frame = RETRY_FRAME_LABELS[used - 1] ?? "retry"
       let fallbackSpec: string | null = null
       if (cfg.retry.modelFallback.length > 0 && used >= cfg.retry.fallbackAfter) {
         const spec = cfg.retry.modelFallback[Math.min(used - cfg.retry.fallbackAfter, cfg.retry.modelFallback.length - 1)]
@@ -146,6 +270,7 @@ export function createRetryController(deps: RetryDeps): RetryController {
           fallbackSpec = `${ref.providerID}/${ref.id}${ref.variant ? "#" + ref.variant : ""}`
         }
       }
+      escalations.set(sessionID, { attempt: used, frame, pattern: signal.patternId, mode: signal.mode })
       audit("retry", {
         sessionID,
         agent,
@@ -164,7 +289,21 @@ export function createRetryController(deps: RetryDeps): RetryController {
           await ctx.session.prompt({ sessionID, text: nudgeText, metadata })
         }
       } catch (error) {
-        audit("error", { where: "retry-continue", message: errorMessage(error) })
+        // Delivery failed: roll back the attempt/dedupe/fallback/escalation state
+        // so the next event can retry instead of leaking stale state.
+        if (used <= 1) attempts.delete(sessionID)
+        else attempts.set(sessionID, used - 1)
+        forgetHandledRefusal(sessionID, messageKey)
+        pendingFallback.delete(sessionID)
+        escalations.delete(sessionID)
+        audit("error", {
+          where: "retry-continue",
+          sessionID,
+          agent,
+          attempt: used,
+          frame,
+          message: errorMessage(error),
+        })
       }
     } catch (error) {
       audit("error", { where: "retry-event", message: errorMessage(error) })
@@ -183,5 +322,5 @@ export function createRetryController(deps: RetryDeps): RetryController {
     }
   }
 
-  return { handleEvent, rememberStep, takePendingFallback, run }
+  return { handleEvent, rememberStep, takePendingFallback, pendingEscalation, run }
 }

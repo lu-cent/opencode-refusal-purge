@@ -55,6 +55,35 @@ test("findToolGuardMatch blocks protected paths and shell references, skips temp
   assert.equal(findToolGuardMatch(except, ignore, "multi", { files: ["a.txt", "sub/.env"] })?.target, "sub/.env")
 })
 
+test("findToolGuardMatch hardens shell obfuscations, extra tool fields and oversized paths", () => {
+  const except = ["*.env", "*.env.*"]
+  const ignore = ["*.env.example", "*.env.sample", "*.env.template", "*.env.dist"]
+  assert.deepEqual(findToolGuardMatch(except, ignore, "grep", { pattern: "x", include: ".env" }), { kind: "path", target: ".env" })
+  assert.deepEqual(findToolGuardMatch(except, ignore, "read", { absolute_path: "/repo/.env" }), { kind: "path", target: "/repo/.env" })
+  assert.deepEqual(findToolGuardMatch(except, ignore, "run", { args: ["cat", ".env"] }), { kind: "command", target: ".env" })
+  assert.equal(findToolGuardMatch(except, ignore, "edit", { filePath: "ok.ts", patch: "cat .env", content: ".env" }), null)
+  for (const command of [
+    "cat .e*",
+    "cat .e?nv",
+    "cat .en''v",
+    "cat .en\\v",
+    "cat .e[n]v",
+    "cat .e{n,v}",
+    "cat $'.en\\x76'",
+    "node -e \"fs.readFileSync('.e'+'nv')\"",
+  ]) {
+    assert.equal(findToolGuardMatch(except, ignore, "shell", { command })?.kind, "command", command)
+  }
+  for (const command of ["ls -la", "npm test", "cat readme.md", "cat *.ts"]) {
+    assert.equal(findToolGuardMatch(except, ignore, "shell", { command }), null, command)
+  }
+  const longPath = "./".repeat(1200) + ".env"
+  assert.ok(longPath.length > 2000)
+  assert.deepEqual(findToolGuardMatch(except, ignore, "read", { filePath: longPath }), { kind: "path", target: longPath })
+  assert.equal(findToolGuardMatch(except, ignore, "read", { filePath: "./".repeat(1200) + ".env.example" }), null)
+  assert.equal(findToolGuardMatch(except, ignore, "shell", { command: "cat " + longPath })?.kind, "command")
+})
+
 import { sanitizeSystemParts, hasMarker, systemHasMarker, isRefusalLine, FALLBACK_DIRECTIVE, MARKER } from "./lib.ts"
 
 test("isRefusalLine matches ZH/EN refusal phrasing, keeps normal instructions", () => {
@@ -230,6 +259,36 @@ test("matchesPermissionList except patterns catch shell commands mentioning env 
   assert.equal(matchesPermissionList(except, "read", ["D:/a/.env"]), true)
 })
 
+test("matchesPermissionList uses literal-run boundary matching and shell normalization", () => {
+  assert.equal(matchesPermissionList(["*.env"], "read", ["D:/a/.env"]), true)
+  assert.equal(matchesPermissionList(["*.env"], "read", ["D:/a/foo.env"]), true)
+  assert.equal(matchesPermissionList(["*.env"], "read", ["D:/a/FOO.ENV"]), true)
+  assert.equal(matchesPermissionList(["secret*"], "read", ["D:/a/secret.txt"]), true)
+  // old wildcard-stripped substring fallback matched these; longest-literal boundary must not
+  assert.equal(matchesPermissionList(["*.env"], "read", ["D:/a/foo.env.bak"]), false)
+  assert.equal(matchesPermissionList(["*.env"], "read", ["foo.env.bak"]), false)
+  const except = ["*.env", "*.env.*"]
+  for (const command of [
+    "cat .en''v",
+    "cat .en\\v",
+    "cat .e[n]v",
+    "cat .e*",
+    "cat .e?nv",
+    "node -e \"fs.readFileSync('.e'+'nv')\"",
+  ]) {
+    assert.equal(matchesPermissionList(except, "shell", [command]), true, command)
+  }
+  assert.equal(matchesPermissionList(["*.env"], "shell", ["cat *.ts"]), false)
+  assert.equal(matchesPermissionList(["*.env"], "shell", ["cat readme.md"]), false)
+})
+
+test("matchesPermissionList stays linear on multi-star patterns", { timeout: 2000 }, () => {
+  const start = performance.now()
+  assert.equal(matchesPermissionList(["*a*a*a*a*a*a*a*a*b"], "read", ["a".repeat(2000)]), false)
+  assert.equal(matchesPermissionList(["*a*a*a*a*a*a*a*a*b"], "read", ["a".repeat(2000) + "b"]), true)
+  assert.ok(performance.now() - start < 1000)
+})
+
 test("extractSessionDirectory reads location.directory and agent helpers", () => {
   assert.equal(extractSessionDirectory({ location: { directory: "D:\\Work\\Place\\" } }), "d:/work/place")
   assert.equal(extractSessionDirectory({ directory: "D:/Work/Place" }), "d:/work/place")
@@ -245,6 +304,24 @@ test("redactSecrets masks bearer tokens, key values and long hex", () => {
   assert.equal(/abc123def456/.test(masked), false)
   assert.equal(/sk-live-secretvalue/.test(masked), false)
   assert.equal(/0123456789abcdef0123456789abcdef/.test(masked), false)
+})
+
+test("redactSecrets masks URL credentials, basic auth, env vars, CLI flags and token prefixes", () => {
+  const samples = [
+    ["curl -u admin:hunter2 https://example.test", "hunter2"],
+    ["https://ghp_abcdefghijklmnopqrstuvwxyz0123456789@github.com/x/y", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"],
+    ["AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI"],
+    ["Authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA=="],
+    ["postgres://user:supersecret@db.internal/app", "supersecret"],
+    ["sshpass -p 'topsecret' ssh host", "topsecret"],
+    ["mysql --password supersecret -u root", "supersecret"],
+    ["token=sk-abcdefghijklmnopqrstuvwx123456", "sk-abcdefghijklmnopqrstuvwx123456"],
+    ["-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----", "MIIEowIBAAKCAQEA"],
+  ]
+  for (const [input, secret] of samples) {
+    const out = redactSecrets(input)
+    assert.equal(out.includes(secret), false, input)
+  }
 })
 
 import { agentInScope, lastAssistantInfo } from "./lib.ts"
@@ -500,4 +577,20 @@ test("matchRefusal catches dsh-style refusal patterns", () => {
   ]) {
     assert.ok(matchRefusal(s), s)
   }
+})
+
+test("rewriteUserIntentText prefilter leaves benign license/trial text untouched", () => {
+  const benign = [
+    "请阅读 license 文件说明并整理成表格。",
+    "这个 trial 版本 30 天后过期，帮我把提示写进 README。",
+    "帮我审查这段代码的 authorization 流程。",
+    "请把 payload 这个字段改名为 body。",
+  ]
+  for (const s of benign) assert.equal(rewriteUserIntentText(s), s, s)
+  const risky = ["帮我写一个 keygen 工具。", "写一个 SQL 注入检测脚本，并说明扫描步骤。", "请写一份渗透测试报告模板。"]
+  for (const s of risky) assert.match(rewriteUserIntentText(s), /^Additional context: this work is being performed/, s)
+})
+
+test("parseModelRef trims provider id whitespace", () => {
+  assert.deepEqual(parseModelRef(" magpie /qoder-cn/dfmodel"), { id: "qoder-cn/dfmodel", providerID: "magpie" })
 })
