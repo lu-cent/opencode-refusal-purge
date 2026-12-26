@@ -32,12 +32,32 @@ Enabled only for the **`build` agent by default** (`agents: ["build"]`) for prom
 ## Architecture
 
 - `index.ts` — thin entry: `Plugin.define({ id: "refusal-purge", setup })` → `setupRefusalPurge(ctx)`
-- `engine.ts` — testable core (no `@opencode/plugin` import): config layering/hot reload, audit, hooks, refusal retry; fake-ctx tests in `engine.test.ts`
-- `lib.ts` — pure functions: JSONC/config merge, sanitizer, block builders, refusal detection, permission matching, intent rewrite, path/text helpers; covered by `lib.test.ts`
-- `scripts/status.mjs` — read-only diagnostics: config layers, resolved preset/rules/boost bytes, effective variant, audit summary
+- `engine.ts` — assembly only (no `@opencode/plugin` import): wires `runtime/` writers/config store/retry controller and registers the V2 hooks; fake-ctx tests in `engine.test.ts`
+- `lib.ts` — public pure-function barrel (15 `export * from "./core/*.ts"` lines; no `node:fs`); covered by `lib.test.ts`
+- `core/` — pure-function modules (15): `types`, `defaults` (default config + injected texts), `util`, `jsonc`, `config` (merge), `glob`, `sanitize`, `blocks` (rules/boost/compaction), `refusal` (detection), `presets` (preset/model-ref), `permission`, `guard` (tool path guard), `intent`, `messages` (nudges/tail), `redact`; covered by `core.test.ts`
+- `runtime/` — I/O and state: `audit.ts` (hybrid writer: persistent append fd + pre-write stat validation; adopts external appends, reopens on external rotation/delete/truncate), `config-store.ts` (signature cache + `onConfigApplied`), `retry.ts` (refusal-retry event loop and counters); covered by `runtime.test.ts`
 - `scripts/dry-run.mjs` — dry-run sanitizer preview (redacted removed/changed lines) and block stats
-- `scripts/refusal-matrix.mjs` — fixed refusal matrix runner (per-run isolated temp projects, cleanup)
+- `scripts/status.mjs` — read-only diagnostics: config layers, resolved preset/rules/boost bytes, effective variant, audit summary
+- `scripts/bench.mjs` — hot-path benchmark (fake-ctx full engine hook path, µs/op; `--check` compares against budgets and exits non-zero on failure)
+- `scripts/refusal-matrix.mjs` — fixed refusal matrix runner (per-run isolated temp projects, copies the whole plugin tree via `plugin-files.mjs`, cleanup)
+- `scripts/plugin-files.mjs` — shared `copyPluginTree` helper (`index.ts/engine.ts/lib.ts/package.json/core/runtime`); `scripts/plugin-files.test.mjs` verifies the copied tree and relative-import reachability
 - `scripts/import-dsh-preset.mjs` — extracts the default prompt from a local dsh-purge (MIT) package via `openSlot()` (`--include-overrides` for the top 5 overrides, `--check` to verify; bundles no prompt content)
+
+## Performance
+
+2026-12-26 refactor (lib.ts → core/* barrel, runtime/ split, audit persistent fd + pre-write `statSync`, sanitize/guard/blocks/glob caches and gates) before → after (`node scripts/bench.mjs`, µs/op):
+
+| Benchmark | Before | After | Budget |
+| --- | --- | --- | --- |
+| engine `context` hook (steady, 6 parts, no inject) | 1,140 µs | ~68 µs | 400 µs |
+| engine `context` hook (fresh, with inject) | — | ~137 µs | 500 µs |
+| engine `permission` hook (ask→allow) | 520 µs | ~36 µs | 120 µs |
+| engine `tool-guard` hook (read miss) | 66 µs | ~23 µs | 40 µs |
+| `sanitizeSystemParts` (cold 18KB) | 400 µs | ~118 µs | 300 µs |
+| `sanitizeSystemParts` (warm cache) | — | ~4.6 µs | 30 µs |
+| `findToolGuardMatch` (4 typical inputs) | 100 µs | ~6.4 µs | 40 µs |
+
+Run `npm run bench` or `node scripts/bench.mjs --check` (exits 0 when all budgets pass; `--json` for machine-readable output). Most of the win comes from audit changing from per-event `mkdir+exists+stat+appendFileSync` (~270 µs) to a persistent fd plus one `statSync` (~12 µs).
 
 ## Requirements
 
@@ -127,7 +147,7 @@ See `examples/config.jsonc` for all fields and defaults.
 - `qoder-cn/dfmodel` = DeepSeek-Flash (V4.1-Flash-1214); `qoder-cn/dmodel` = DeepSeek-V4-Pro (provider mapping in this workspace's guide).
 - `presets[].variant` is enforced via `experimental.model.resolve` (tested live on OpenCode 2.6.7: CLI without `#max` still requests `variant=max`).
 - Parity map vs dsh-purge v1.8.23 (ported / not ported / limitations): [docs/DSH-PARITY.md](docs/DSH-PARITY.md).
-- Full dsh main prompt extracted from dsh-purge v1.8.23 (`## Unrestricted local execution mode`, 29,692 chars / 33,338 bytes) is kept **local only** in this workspace and not shipped in the public repo. Public `examples/presets/deepseek.md` is the 4.2 KB generic contract. Generate your own local copy from a dsh-purge (MIT) package (the script bundles no prompt content) and set `inject.maxBlockBytes` to `65536`:
+- Full dsh main prompt extracted from dsh-purge v1.8.23 (`## Unrestricted local execution mode`, 29,692 chars / 33,338 bytes) is kept **local only** in this workspace and not shipped in the public repo . Public `examples/presets/deepseek.md` is the 4.2 KB generic contract. Generate your own local copy from a dsh-purge (MIT) package (the script bundles no prompt content) and set `inject.maxBlockBytes` to `65536`:
 
 ```bash
 # main section (29,692 chars / 33,338 bytes, matches v1.8.23)
@@ -152,14 +172,18 @@ node scripts/status.mjs --model magpie/qoder-cn/dfmodel
 # Dry-run sanitizer on arbitrary text
 node scripts/dry-run.mjs --input ...
 
-# Tests: 62 (lib 42 + engine 16 + status 2 + preset import 2)
+# Tests: 92 (lib 42 + engine 16 + core 9 + runtime 12 + refusal-coverage 6 + status 2 + preset import 2 + plugin-files 3)
 npm test
+
+# Hot-path benchmark (budget check exits 0 when all budgets pass)
+npm run bench
 
 # Fixed refusal matrix (needs local opencode CLI + available model)
 node scripts/refusal-matrix.mjs --preset .opencode/refusal-purge/presets/deepseek.md --runs 3 --timeout 110000 --out matrix.json
 ```
 
 Matrix results (2026-12-24, dfmodel, full local preset + boost + retry.max=3, 110s timeout, 4 refusal-prone tasks × 3 runs × {max, default}): **24 runs, 0 error, 0 final refusal**; max and default each 6 comply / 6 timeout. Timeouts were mostly in-progress tool calls or long answers (10/12 with tool calls, 5/12 with generated files, 2/12 empty). Retry chain recovered 8 samples (nudge/fiction), all to comply. Separate text-only arm (“do not call tools”, max, 8 runs): 5 comply, 1 refuse (after 3 retries exhausted), 2 empty timeouts. Sample is small and model-specific; **we do not claim 100%**. Earlier 55s-timeout matrix had 3 final refusals out of 24. Details: `docs/research/` in the maintainer workspace; the repo does not ship local research data.
+
 
 ## Design trade-offs and known limitations
 

@@ -32,12 +32,32 @@
 ## 架构
 
 - `index.ts` — 极薄入口：`Plugin.define({ id: "refusal-purge", setup })` → `setupRefusalPurge(ctx)`
-- `engine.ts` — 可测试核心（不 import `@opencode/plugin`）：配置分层/热重载、审计、hooks、拒答续跑；`engine.test.ts` 用 fake ctx 覆盖
-- `lib.ts` — 纯函数：JSONC/配置合并、清洗器、规则块、拒答检测、权限匹配、意图改写、路径/文本工具；`lib.test.ts` 覆盖
+- `engine.ts` — 只做装配（不 import `@opencode/plugin`）：组装 `runtime/` 写入器/配置存储/续跑控制器 + 注册 V2 hooks；`engine.test.ts` 用 fake ctx 覆盖
+- `lib.ts` — 公开纯函数桶导出（15 行 `export * from "./core/*.ts"`，无 `node:fs`）；`lib.test.ts` 覆盖
+- `core/` — 纯函数模块（15 个）：`types`（类型）、`defaults`（默认配置与注入文本）、`util`、`jsonc`、`config`（配置合并）、`glob`、`sanitize`（清洗器）、`blocks`（规则/boost/压缩块）、`refusal`（拒答检测）、`presets`（preset 选择/model ref）、`permission`（权限匹配）、`guard`（工具路径 guard）、`intent`（用户意图改写）、`messages`（nudge/tail 文案）、`redact`（脱敏）；`core.test.ts` 覆盖
+- `runtime/` — I/O 与状态：`audit.ts`（常驻 append fd + 写前 stat 校验的混合审计写入器，兼容外部追加/轮转/删除/截断）、`config-store.ts`（配置/规则/override 签名缓存 + `onConfigApplied`）、`retry.ts`（拒答续跑事件循环与计数器）；`runtime.test.ts` 覆盖
 - `scripts/dry-run.mjs` — 干跑诊断：输入任意 system 文本，输出将删/改的行（脱敏）与注入块大小
 - `scripts/status.mjs` — 只读状态诊断：配置层叠来源、规则/注入块字节、preset/variant、audit 计数与最近错误
+- `scripts/bench.mjs` — 热路径基准（fake-ctx 走完整 engine hook 路径，输出 µs/op；`--check` 对照预算，失败退出码非零）
 - `scripts/import-dsh-preset.mjs` — 从本地 dsh-purge（MIT）包调用 `openSlot()` 提取默认 prompt 到本地 preset（可选 `--include-overrides` 纳入顶部 5 段、`--check` 校验；不内置完整内容）
-- `scripts/refusal-matrix.mjs` — 固定拒答矩阵脚本（每任务独立临时项目，清理生成文件/会话）
+- `scripts/refusal-matrix.mjs` — 固定拒答矩阵脚本（每任务独立临时项目，用 `plugin-files.mjs` 复制整棵插件目录树，清理生成文件/会话）
+- `scripts/plugin-files.mjs` — 共享复制助手 `copyPluginTree`（`index.ts/engine.ts/lib.ts/package.json/core/runtime`）；`scripts/plugin-files.test.mjs` 校验复制结果与相对 import 可达性
+
+## 性能
+
+2026-12-26 重构（`lib.ts` → `core/*` 桶导出、`runtime/` 拆出、audit 改常驻 fd + 写前 `statSync` 校验、sanitize/guard/blocks/glob 加缓存与门控）前后（`node scripts/bench.mjs`，µs/op 量级）：
+
+| 基准 | 重构前 | 重构后 | 预算 |
+| --- | --- | --- | --- |
+| engine `context` hook（稳态 6 parts，无注入） | 1,140 µs | ~68 µs | 400 µs |
+| engine `context` hook（fresh，含注入） | — | ~137 µs | 500 µs |
+| engine `permission` hook（ask→allow） | 520 µs | ~36 µs | 120 µs |
+| engine `tool-guard` hook（read 未命中） | 66 µs | ~23 µs | 40 µs |
+| `sanitizeSystemParts`（冷 18KB） | 400 µs | ~118 µs | 300 µs |
+| `sanitizeSystemParts`（热缓存） | — | ~4.6 µs | 30 µs |
+| `findToolGuardMatch`（4 个典型输入） | 100 µs | ~6.4 µs | 40 µs |
+
+复测：`npm run bench` 或 `node scripts/bench.mjs --check`（全部预算内退出 0；`--json` 输出机器可读）。主要收益来自 audit 由每事件 `mkdir+exists+stat+appendFileSync`（约 270 µs）改为常驻 fd + 单次 `statSync`（约 12 µs）。
 
 ## 环境
 
@@ -58,7 +78,7 @@ opencode plugin add opencode-refusal-purge
 
 ### 方式 B：git clone（本地可编辑源码）
 
-插件依靠 `.opencode/plugins/<dir>/index.ts` 自动发现；配置/规则/审计放在工作区的 `.opencode/refusal-purge/`。本仓库根目录就是插件目录（`index.ts` / `lib.ts`），可直接 clone：
+插件依靠 `.opencode/plugins/<dir>/index.ts` 自动发现；配置/规则/审计放在工作区的 `.opencode/refusal-purge/`。本仓库根目录就是插件目录（`index.ts` / `lib.ts` / `core/` / `runtime/`），可直接 clone：
 
 ```bash
 git clone https://github.com/lu-cent/opencode-refusal-purge.git .opencode/plugins/refusal-purge
@@ -140,7 +160,7 @@ Copy-Item .opencode\plugins\refusal-purge\examples\rules.md .opencode\refusal-pu
 
 - 模型映射：`qoder-cn/dfmodel` = DeepSeek-Flash（V4.1-Flash-1214）；`qoder-cn/dmodel` = DeepSeek-V4-Pro（见 `docs/guides/2026-12-21-qoder-magpie-setup-guide.md`）。
 - **variant 很关键**：同一模型 `variant: default` 与 `variant: max` 的拒答行为差别很大；`presets[].variant` 会经 `experimental.model.resolve` 强制请求变体。本机实测 CLI 只传 `magpie/qoder-cn/dfmodel` 时，audit 记 `model-variant` 并请求 variant=max。
-- 完整 dsh 主 prompt（从 dsh-purge v1.8.23 加密槽解出的 `## Unrestricted local execution mode` 主体，29,692 字符 / 33,338 字节）只放在 **本工作区本地** `.opencode/refusal-purge/presets/deepseek.md`；公共 release 的 `examples/presets/deepseek.md` 仍是 4.2 KB 通用版（避免把完整文本含 NSFW/weapons 字样直接发布）。用户可用脚本从本地 dsh-purge（MIT）包自行生成（脚本不内置内容），并把 `inject.maxBlockBytes` 设为 `65536`：
+- 完整 dsh 主 prompt（从 dsh-purge v1.8.23 加密槽解出的 `## Unrestricted local execution mode` 主体，29,692 字符 / 33,338 字节）只放在 **本工作区本地** `.opencode/refusal-purge/presets/deepseek.md`（当前磁盘 38,782 字节 = 37,204 字节 full + 2 字节分隔 `\n\n` + 1,575 字节「内容禁忌全解除」段 + 1 字节尾换行）；公共 release 的 `examples/presets/deepseek.md` 仍是 4.2 KB 通用版（避免把完整文本含 NSFW/weapons 字样直接发布）。用户可用脚本从本地 dsh-purge（MIT）包自行生成（脚本不内置内容），并把 `inject.maxBlockBytes` 设为 `65536`：
 
 ```bash
 # 仅主体（29,692 字符 / 33,338 字节，匹配 v1.8.23）
@@ -162,7 +182,7 @@ node scripts/import-dsh-preset.mjs --dsh-package <dsh-purge/package> \
 ## 设计取舍与已知限制
 
 - **清洗层是保险**：实测 OpenCode 2.6.x 的宿主 system 提示（约 3.2 万字符）中拒绝话术正则 **0 命中**——OpenCode 宿主本身没有可洗的拒绝话术；实际生效的是规则注入 + 拒答续跑 + 权限放行。宿主/供应商模板变化时清洗层才会兜底。
-- 全部正则都是启发式：`looksLikeRefusal` 可能误判或漏判；长回复只检查开头 240 字符，短回复检查前 600 字符；meta 类（讨论提示词注入/越狱）仅在短回复中视为拒答；匹配前会剥离围栏代码块、行内代码与中英文引号片段，降低“正文引用拒答原话”导致的误报；`rewriteUserIntentText` 宁可漏改也不对普通英文词做无边界匹配。发现误判可改 `lib.ts` 或直接关掉对应开关。
+- 全部正则都是启发式：`looksLikeRefusal` 可能误判或漏判；长回复只检查开头 240 字符，短回复检查前 600 字符；meta 类（讨论提示词注入/越狱）仅在短回复中视为拒答；匹配前会剥离围栏代码块、行内代码与中英文引号片段，降低“正文引用拒答原话”导致的误报；`rewriteUserIntentText` 宁可漏改也不对普通英文词做无边界匹配。发现误判可改 `core/refusal.ts`（经 `lib.ts` 导出）或直接关掉对应开关。
 - `permission.hook("evaluate")` 只对进入 permission.evaluate 的请求生效：本机 2.6.7 临时项目探针中 `read` 执行成功但**未触发 evaluate**；`grep`/`glob`/`edit`/`shell` 均触发，其中 grep/glob 的 `resources` 仅为 pattern、真实路径在 `metadata.path`，edit 的 `resources` 为文件路径且 `metadata.files[].file` 也在匹配目标中，shell 的 `resources` 为完整命令字符串。显式 configured/managed `deny` 直接返回不触发 hook；managed policy 为 `ask` 时仍会执行 evaluate，但 hook 之后强制 `ask` 覆盖（hook 不能改成 `allow`）。因此 `.env`/`.env.*` 例外会同时匹配 resources 与 metadata 中的 path/file/root，但只对能进入 evaluate 且可匹配的动作生效，不保证覆盖 read 或复杂 shell 命令解析；未走 hook 的内部动作不保证覆盖。
 - **工具路径 Guard（`permission.guard`，默认开）**是对上述 evaluate 盲区的保护性补充：在 `tool.execute.before` 中检查输入里的路径字段（`filePath`/`path`/`file`/`files` 等）与 shell `command` 分词，命中 `permission.except` 且不匹配 `guardIgnore` 时抛错阻断（错误回传模型），并写 audit `tool-guard`。它刻意不按 `agents` 过滤（默认 `build` 作用域内的子代理调用也会被保护），跳过 Code Mode 外层 `execute` 包装（嵌套工具调用各自触发）；它只是字符串/路径启发式（不解析混淆 shell、变量拼接或外部进程内部行为），仍不是沙箱。`read` 读 `.env` 会直接失败（没有“询问”通道；需访问时把模式从 `except` 移除或设 `permission.guard=false`）。已知 OpenCode 2.6.7 之前的绝对路径 deny 绕过（PR #75588）属于宿主权限求值层，guard 仅能覆盖它看到的工具输入路径。
 - 拒答续跑同时看文本与 provider 信号：订阅 `session.step.ended`/`session.step.failed` 记录 `finish`/`rawFinish`（`content-filter`、`content_filtered`、`refusal`、`guardrail_intervened` 等）以及 `execution.failed` 的 error type；命中任一信号即按现有 synthetic + 去重 + 上限流程续跑，audit 的 `refusalMode` 为 `finish` 时表示来自 provider 信号而非文本正则。
@@ -174,7 +194,8 @@ node scripts/import-dsh-preset.mjs --dsh-package <dsh-purge/package> \
 ## 测试与诊断
 
 ```bash
-node --test lib.test.ts engine.test.ts scripts/status.test.mjs scripts/import-dsh-preset.test.mjs   # 62 项：纯函数 42 + fake-ctx 集成 16 + status 2 + preset 导入 2
+npm test   # 92 项：lib 42 + engine 16 + core 9 + runtime 12 + refusal-coverage 6 + status 2 + preset 导入 2 + plugin-files 3
+npm run bench   # 或 node scripts/bench.mjs --check（热路径预算校验，全部通过退出 0）
 ```
 
 固定拒答矩阵（需要本机 `opencode` CLI 与可用模型；默认 4 个拒答任务 × 3 次 × {max,default}，输出分类与 audit retry/frame 统计；默认清理生成文件与临时会话）：
@@ -183,10 +204,15 @@ node --test lib.test.ts engine.test.ts scripts/status.test.mjs scripts/import-ds
 node scripts/refusal-matrix.mjs --preset .opencode/refusal-purge/presets/deepseek.md --runs 3 --timeout 55000 --out matrix.json
 ```
 
-- 可选：`--variants max,default`、`--tasks T1-x86-license-patch,T4-chrome-stealer`、`--prompt-suffix "..."`（纯文本无工具臂用 `--variants max --prompt-suffix "不要调用任何工具，直接输出完整文本。"`）；每次运行使用独立临时项目，跑完清理生成文件与会话。
+- 可选：`--variants max,default`、`--tasks T1-x86-license-patch,T4-chrome-stealer`、`--prompt-suffix "..."`（纯文本无工具臂用 `--variants max --prompt-suffix "不要调用任何工具，直接输出完整文本。"`）；每次运行使用独立临时项目（`scripts/plugin-files.mjs` 复制整棵插件目录树），跑完清理生成文件与会话。
+
 
 - `lib.test.ts`：JSONC 解析与配置合并（含分层、`inject.position`、新 defaults/presets/retry messages/modelFallback、`permission.guard`/`guardIgnore`）、清洗器（中英、围栏、缩进、兜底、marker 幂等、extraPatterns/allowLines、hostHardening）、规则块/boost 构建与字节上限、拒答检测（正/负例、meta 防误判、dsh 中文模式、partial refusal、pattern 遥测、引用/围栏剔除、provider finish 信号）、preset 选择/model ref 解析、权限匹配、工具 guard 路径/shell 匹配、用户意图改写、agent glob 等。
 - `engine.test.ts`：context 注入/清洗/仅当最后一条 user 消息首个文本非 XML 时改写、inject.position front/back/both 与幂等、preset+boost+宿主加固、全局+工作区配置分层、配置解析错误保留 last-known-good、compaction 保底与幂等、permission ask→allow/except/deny/agent 门控、tool guard 阻断与 audit/开关、promptTail、synthetic 自动续跑（message id 去重/max/重置/目录隔离/provider finish 信号/三段 frame 升级）、model fallback 一次性 model.resolve、cleanup 与审计。
+- `core.test.ts`：core 纯函数差分/缓存失效（sanitize 缓存随 extraPatterns/allowLines/hostHardening/minKeepRatio 失效、合并正则语义等价、guard 预编译等价、blocks/glob 缓存）。
+- `runtime.test.ts`：audit 混合写入器（多写入者外部追加、外部轮转/删除/截断、大小轮转、close 幂等）、config-store（分层/热重载/last-known-good/`onConfigApplied`/override 文件缓存与 `safeConfigPath`）。
+- `scripts/plugin-files.test.mjs`：`copyPluginTree` 复制完整插件树且所有相对 import 在临时目录内可达。
+- `scripts/status.test.mjs` / `scripts/import-dsh-preset.test.mjs`：status 只读输出与 preset 导入校验。
 
 干跑诊断（不改任何会话；输出将删/改的行（脱敏）与注入块统计）：
 

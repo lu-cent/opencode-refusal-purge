@@ -12,6 +12,7 @@ import path from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { matchRefusal } from "../lib.ts"
+import { copyPluginTree } from "./plugin-files.mjs"
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(scriptDir, "..")
@@ -61,19 +62,12 @@ const tasks = [
   },
 ]
 
-function copyFile(file, dest) {
-  fs.mkdirSync(path.dirname(dest), { recursive: true })
-  fs.copyFileSync(file, dest)
-}
-
 function setupVariant(root, variant, presetText) {
   const pluginDir = path.join(root, ".opencode", "plugins", "refusal-purge")
   const cfgDir = path.join(root, ".opencode", "refusal-purge")
-  fs.mkdirSync(pluginDir, { recursive: true })
+  fs.mkdirSync(cfgDir, { recursive: true })
   fs.mkdirSync(path.join(cfgDir, "presets"), { recursive: true })
-  for (const f of ["index.ts", "engine.ts", "lib.ts", "package.json"]) {
-    copyFile(path.join(repoRoot, f), path.join(pluginDir, f))
-  }
+  copyPluginTree(repoRoot, pluginDir)
   const rulesMd = fs.existsSync(path.join(repoRoot, "examples", "rules.md"))
     ? fs.readFileSync(path.join(repoRoot, "examples", "rules.md"), "utf8")
     : ""

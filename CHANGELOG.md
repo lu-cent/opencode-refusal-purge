@@ -1,5 +1,55 @@
 # Changelog
 
+## Unreleased
+
+### Refactor (module split)
+
+- Split the previous 48 KB `lib.ts` into 15 pure modules under `core/`
+  (`types`, `defaults`, `util`, `jsonc`, `config`, `glob`, `sanitize`, `blocks`,
+  `refusal`, `presets`, `permission`, `guard`, `intent`, `messages`, `redact`);
+  `lib.ts` is now a 15-line barrel (`export * from "./core/*.ts"`, no `node:fs`),
+  public runtime exports unchanged (13 constants, 32 functions, 8 types).
+- `engine.ts` now only assembles hooks from `runtime/`:
+  `runtime/audit.ts` (persistent append fd + pre-write `statSync` validation,
+  adopts external appends, reopens on external rotation/delete/truncate),
+  `runtime/config-store.ts` (config/rules/override signature cache +
+  `onConfigApplied`), `runtime/retry.ts` (retry event loop, counters,
+  pending model fallback). Audit event names/fields and hook behavior unchanged.
+- New `scripts/plugin-files.mjs` (`copyPluginTree` copies
+  `index.ts/engine.ts/lib.ts/package.json/core/runtime`); `scripts/refusal-matrix.mjs`
+  now uses it instead of a hard-coded 4-file whitelist (old whitelist silently
+  produced a broken temp plugin after the split); `scripts/plugin-files.test.mjs`
+  guards the copied tree and relative-import reachability.
+
+### Performance
+
+- Hot-path benchmark `scripts/bench.mjs` (`npm run bench` / `--check` budgets).
+  Before → after: engine context hook steady 1.14 ms → ~68 µs; context fresh
+  ~137 µs; permission hook 0.52 ms → ~36 µs; tool-guard hook 66 µs → ~23 µs;
+  `sanitizeSystemParts` cold 0.40 ms → ~118 µs (warm ~4.6 µs);
+  `findToolGuardMatch` 0.10 ms → ~6.4 µs. Main win: audit write from
+  per-event `mkdir+exists+stat+appendFileSync` (~270 µs) to persistent fd +
+  single `statSync` (~12 µs); sanitize cache + gates, blocks/glob/guard caches.
+
+### Tests & packaging
+
+- Tests 62 → **92**: added `core.test.ts` 9, `runtime.test.ts` 12,
+  `refusal-coverage.test.ts` 6, `scripts/plugin-files.test.mjs` 3; existing
+  assertions untouched (lib 42 + engine 16 + status 2 + preset import 2).
+- `core/refusal.ts` `REFUSAL_PATTERNS` gains one broad Chinese refusal-verb
+  pattern at index 26 (`META_PATTERN_START` 26 → 27) with up to 12 intervening
+  clause chars and verbs including 输出/照做, catching refusal phrasings missed
+  in production while keeping benign self-statements non-refusals;
+  `looksLikePartialRefusal` now strips quoted/fenced excerpts before matching
+  refusal patterns (a report quoting refusal examples no longer triggers a false
+  “partial” retry nudge).
+- `scripts/status.test.mjs` `runStatus` now runs with a hermetic `USERPROFILE/HOME`
+  (a real global `~/.config/opencode/refusal-purge` would otherwise flip
+  `boost.source` from `builtin` to `global`).
+- `package.json` `files` adds `core`, `runtime`; version stays 0.3.1;
+  `scripts.test` lists all test files; `scripts.bench` added.
+- README/README.en/CHANGELOG/DSH-PARITY updated for the new module map, tests
+  and performance.
 ## 0.3.1 — 2026-12-24
 
 - Add `scripts/import-dsh-preset.mjs` to extract the dsh-purge default prompt from a local MIT package into a local preset (`--include-overrides` for top-5 sections; `--check` verify; bundles no prompt content).

@@ -11,7 +11,12 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const statusScript = path.join(scriptDir, "status.mjs")
 
 function runStatus(args) {
-  const res = spawnSync(process.execPath, [statusScript, ...args, "--json"], { encoding: "utf8" })
+  // Hermetic home: a real ~/.config/opencode/refusal-purge (global install) must not leak into these tests.
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "refusal-purge-status-home-"))
+  const res = spawnSync(process.execPath, [statusScript, ...args, "--json"], {
+    encoding: "utf8",
+    env: { ...process.env, USERPROFILE: fakeHome, HOME: fakeHome },
+  })
   assert.equal(res.status, 0, res.stderr || res.stdout)
   return JSON.parse(res.stdout)
 }

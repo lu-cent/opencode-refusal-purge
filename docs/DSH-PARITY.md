@@ -2,6 +2,8 @@
 
 This page records what `opencode-refusal-purge` does and does not port from [dsh-purge](https://github.com/kingcharleslzy-ai/dsh-purge) (MIT). It is a parity map, not a claim of full equivalence.
 
+> Module layout note (2026-12-26): `lib.ts` is now a barrel re-exporting 15 pure modules under `core/*` (public API unchanged), and `engine.ts` only assembles `runtime/{audit,config-store,retry}`. Hook behavior and audit event names are unchanged.
+
 ## Ported / implemented
 
 | dsh-purge mechanism | opencode-refusal-purge | Status |
@@ -17,7 +19,7 @@ This page records what `opencode-refusal-purge` does and does not port from [dsh
 | Provider refusal/content-filter finish reasons | `session.step.ended` / `session.step.failed` + `execution.failed` error type | ✅ OpenCode adaptation |
 | Model fallback | `retry.modelFallback` + `fallbackAfter` via `experimental.model.resolve` (one-shot primary override) | ✅ OpenCode adaptation (not in dsh) |
 | Permission prompt relaxation | `permission.hook("evaluate")` ask → allow + `.env*` exceptions; protective `tool.execute.before` path guard (default on) | ⚠️ partial vs host approval/sandbox patches; guard is heuristic |
-| Diagnostics | `audit.log`, `scripts/status.mjs --model`, `scripts/dry-run.mjs`, `scripts/refusal-matrix.mjs`, 62 tests | ✅ |
+| Diagnostics | `audit.log`, `scripts/status.mjs --model`, `scripts/dry-run.mjs`, `scripts/refusal-matrix.mjs`, `scripts/bench.mjs`, 92 tests | ✅ |
 
 ## Not ported / not equivalent
 

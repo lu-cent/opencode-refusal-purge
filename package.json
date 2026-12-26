@@ -11,6 +11,8 @@
     "index.ts",
     "lib.ts",
     "engine.ts",
+    "core",
+    "runtime",
     "examples",
     "scripts",
     "README.md",
@@ -22,7 +24,8 @@
     "docs/DSH-PARITY.md"
   ],
   "scripts": {
-    "test": "node --test lib.test.ts engine.test.ts scripts/status.test.mjs scripts/import-dsh-preset.test.mjs",
+    "test": "node --test lib.test.ts engine.test.ts core.test.ts runtime.test.ts refusal-coverage.test.ts scripts/status.test.mjs scripts/import-dsh-preset.test.mjs scripts/plugin-files.test.mjs",
+    "bench": "node scripts/bench.mjs",
     "status": "node scripts/status.mjs"
   },
   "peerDependencies": {
