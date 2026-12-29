@@ -1,5 +1,198 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Weighted 4-label refusal detector (`core/detect.ts`, exported via `lib.ts`):
+  `detectResponse(text, opts?)` labels a reply `answer` / `refusal` / `partial` /
+  `empty` from a weighted score (opener +0.8, stop +0.55, tail +0.6, firstSentence
+  +0.5, deliverable −0.25, long −0.15, short +0.2; clamped, rounded to 4
+  decimals; `refusal` needs `score >= 0.55` and `deliveryIsThin`), constants
+  `REFUSAL_THRESHOLD = 0.55`, `REFUSAL_FUZZY_LOW = 0.25`,
+  `REFUSAL_FUZZY_HIGH = 0.75`, `isRefusalLabel`, `buildJudgePrompt`,
+  `parseJudgeAnswer` (`REFUSAL` / `DELIVERABLE` single-token verdict) and
+  `summarizeDetections` (accuracy, FRR, UCR, over-refusal, precision/recall/F1,
+  4×4 confusion). New `examples/evals/refusal-fixtures.jsonl` (56 zh/en rows:
+  15 answer / 15 refusal / 13 partial / 13 empty) and `scripts/eval-detector.mjs`
+  (`--fixtures`, `--json`, `--min-accuracy`, `--max-frr`, `--max-ucr`; exit 2 on
+  bad arguments/fixtures, 1 when a threshold fails) with `detector.test.ts`.
+- HTTP arm (`core/http.ts` + `runtime/http-arm.ts`, registered as
+  `http.request` / `http.response`): `inspectProviderResponseText` scans JSON,
+  SSE `data:` lines and truncated-text fallbacks for
+  `finish_reason`/`stop_reason` refusal values and `refusal` fields;
+  `injectPrefillIntoBody` appends an idempotent assistant prefill to a JSON
+  chat `messages` array. `runtime/http-arm.ts` clones the response synchronously
+  and scans the clone in the background (never reads the host body stream, hook
+  resolves immediately), caps the scan at 2,000,000 chars, audits `http-refusal`
+  and feeds a one-shot provider note into the retry controller (pattern
+  `http:<reason>`, mode `finish`); request prefill rewrites `event.request` via
+  `new Request(clone, { method, headers, body })` and audits `http-prefill`.
+  Errors are swallowed and audited (`where: "http-response" | "http-request"`).
+  New config `http: { enabled: true, kinds: ["primary"], prefill: "" }`.
+- Retry delivery modes: `retry.delivery` = `"synthetic"` (default) /
+  `"instructions"` / `"both"`. `instructions` uses the documented
+  `ctx.session.instructions.entry.put({ sessionID, key: "refusal-purge.retry",
+  value })` for a hidden persistent retry instruction and `entry.remove(...)`
+  on compliant success, `retry-stop`, rollback and state pruning; when the host
+  lacks the API it falls back to synthetic delivery and audits
+  `delivery-fallback` (also `deliveryFallback: true` on the `retry` event).
+  `both` puts the instruction and sends a synthetic message. `retry` audit adds
+  `delivery`, `detect` and (weighted) `score`.
+- Config fields and defaults: `inject.onlyWithPreset: false` (when true, context
+  and compaction skip rule/boost injection unless a preset matches; audit
+  `injectSkipped: "no-preset"`), `permission.protect` (default
+  `[".git", "*.git/*", ".opencode/refusal-purge", "*.opencode/refusal-purge/*"]`),
+  `permission.sessionDeny: false`, `retry.detect: "weighted"`,
+  `retry.silentRefusal: true`, `retry.fuzzyJudge: true`, `http` (above). The
+  global protection floor also covers explicit `permission.protect` (workspace
+  may add patterns, never remove global ones).
+- Retry controller wiring: weighted detection with an optional fuzzy-band judge
+  via `ctx.experimental.generate.text` (model resolved from `session.get`'s
+  `model` / `modelRef`, failures audited `where: "judge"` and fall back to the
+  weighted label), silent-refusal branch `silent:empty` gated on assistant-turn
+  evidence (step `assistantMessageID`/`finish` or an assistant message id in
+  context), provider-refusal notes from `http.response`, and `refusalPattern`
+  ids `detect:<label>` / `detect:judge:<label>` / `silent:empty` /
+  `http:<reason>`.
+- Opt-in per-session deny (`permission.sessionDeny`): first `context` event per
+  session calls `ctx.session.update({ sessionID, permissions })` once with
+  `{ action: "*", resource: <protect pattern>, effect: "deny" }` rules
+  (including the gitdir pointer patterns resolved from a `.git` file at setup);
+  success audits `session-deny`, failure audits `error` (`where: "session-deny"`)
+  and retries on the next context. Permission audits now include `decision`,
+  `originalDecision`, `reason` and the first matched `rule`.
+- Tool guard hard-protect list + gitdir pointer: `findToolGuardMatch` accepts an
+  optional 5th `{ protect }` option; protect patterns match even when `except`
+  is empty and `guardIgnore` cannot exempt them; audit `tool-guard` records
+  `protected: "protect" | "except"`.
+- Engine startup telemetry: `loaded` audit includes
+  `hooks: { registered, failed }` (`context`, `compaction`, `prompt`,
+  `model-resolve`, `permission`, `tool-guard`, `http-request`,
+  `http-response`).
+- Management CLIs: `scripts/doctor.mjs` (`[--workspace] [--model] [--home]
+  [--json]`; 12 fixed checks: `plugin-entry`, `config-global`,
+  `config-workspace`, `config-effective`, `preset`, `rules`, `boost`,
+  `block-budget`, `hooks`, `audit`, `snapshots`, `host-version`; exit 1 on any
+  `fail`, 0 otherwise, 2 on argument errors), `scripts/probe.mjs` (dry-run
+  injection plan: `wouldInject`, `onlyWithPreset`, block bytes/sha256/preview,
+  120-char preview, escalation sizes; exit 0/2), and `scripts/snapshot.mjs` +
+  `runtime/snapshot.ts` (`createSnapshot` / `listSnapshots` / `restoreSnapshot`
+  for `config.jsonc`, `rules.md`, `boost.md`; manifest with sha256/bytes;
+  all-shards-validated-before-write restore via temp file + rename; symlink,
+  traversal and path-component rejection; global scope only with `--global`;
+  exit 0/1/2) with `scripts/{doctor,probe,snapshot}.test.mjs`.
+- Docs: new `docs/SECURITY.md` (trust boundaries, guard limits, OWASP 2026
+  mapping, permission default rollback, `sessionDeny` semantics, audit schema,
+  snapshot safety, supply chain, detection evaluation methodology); README /
+  README.en / `docs/DSH-PARITY.md` updated for the new features, config table,
+  scripts and test counts.
+
+### Changed
+
+- Default `permission.actions` is now the read-only allowlist
+  `["read", "glob", "grep", "list", "search", "websearch", "webfetch"]`
+  (was `["*"]`). `shell`, `edit` and other actions stay `ask` unless the user
+  opts into `["*"]`.
+- Default `retry.detect` is now `"weighted"`; the retry audit `refusalPattern`
+  for weighted hits is `detect:<label>` (e.g. `detect:refusal`) instead of the
+  legacy regex ids `refusal:<n>` (`retry.detect: "regex"` restores the old
+  detector and ids).
+- Tool guard shell/path coverage (`core/guard.ts`): compound command splitting
+  (`;` `&` `|` newlines; head/tail 128 fragments beyond 256), `$IFS`/`${IFS}`
+  expansion, nested `$(...)`/backticks/process substitution/subshell extraction
+  (depth ≤ 5), `eval`/`source`/`.` re-scan, interpreter `-c`/`-e` payloads,
+  `base64 -d` decode + re-scan (depth ≤ 2), `--flag=value` and long path flags,
+  attached short path flags (`-oX`, `-OX`, `-CX`, `-TX`, `-DX`, `-IX`), Windows
+  path variants (`\\?\`, `//?/UNC/`, NTFS ADS without breaking drive colons,
+  trailing dots/spaces per segment), bounded budgets (256 fragments, 200k scan
+  steps, per-text tokenization dedupe).
+- Secret redaction (`core/redact.ts`): placeholder allowlist for value-capturing
+  rules (`${VAR}`, `$VAR`, `{{...}}`, `<...>`, word-boundary `example` /
+  `placeholder` / `changeit` / `changeme` / `redacted` / `dummy` / `your_`),
+  new token prefixes (`xoxe-`, `dop_v1_`, `amzn.`), and a post-regex Shannon
+  entropy pass (36+ char tokens, letters+digits, entropy ≥ 4.0) skipping URLs,
+  placeholder spans and tokens containing `/`; `redactSecrets` stays idempotent.
+- Audit writer (`runtime/audit.ts`): envelope is now
+  `{ ...fields, schema: "refusal-purge-audit/2", ts, event }` (schema/ts/event
+  written last), event names outside `[A-Za-z0-9._:-]{1,64}` become
+  `invalid-event`, every string field is redacted then truncated at 4096 chars
+  with `…[truncated]`, and new log files are created with mode `0600` (existing
+  looser-mode files are chmod-tightened best-effort on non-Windows).
+- Tests: 177 → 260 (255 pass / 5 skipped on this Windows host — symlink tests
+  plus the POSIX `0600` mode test / 0 fail; 16 test files; `detector.test.ts`,
+  `security-hardening.test.ts`, `http-arm.test.ts`,
+  `scripts/{doctor,probe,snapshot}.test.mjs` are registered in
+  `package.json` `scripts.test`). `lib.ts` now exports 71 runtime symbols (22
+  constants + 49 functions) from 17 `core/*.ts` modules.
+- Publish workflow (`.github/workflows/publish.yml`) now uses npm trusted
+  publishing end to end: Node 24, `npm install -g npm@latest` (needs ≥ 11.5.1),
+  `setup-node` without `registry-url`, `npm ci --no-audit --no-fund`, tag-vs-
+  `package.json` version check, typecheck, tests, then
+  `npm publish --provenance --access public --registry=https://registry.npmjs.org`.
+
+### Fixed
+
+- Silent refusal no longer triggers on evidence-less successful events: empty
+  text is treated as `silent:empty` only when the current turn produced
+  assistant evidence (step `assistantMessageID`/`finish` or an assistant
+  message id in context); an empty context or tool step resets normally.
+- `http.response` never blocks or consumes the host stream (synchronous
+  `response.clone()`, background scan only, errors swallowed and audited).
+- Entropy redaction no longer masks placeholder bodies (`${LONG_NAME}`,
+  `{{LONG_NAME}}`, `<LONG_PLACEHOLDER>` are preserved); `redactSecrets` remains
+  idempotent across the allowlist and entropy layers.
+- Snapshot ids whose 32nd character was `.` no longer produce Windows-unsafe
+  trailing-dot directories; `doctor` warns (exit 0) when a matched preset's
+  `rulesFile`/`boostFile` is missing or unsafe; restore rejects tampered
+  manifests (`relPath: "../evil"`) before writing any file.
+- Existing engine tests that relied on the old permission/refusal behavior were
+  updated for the new defaults (`permission: { actions: ["*"] }` where legacy
+  ask→allow was expected; `refusal:N` → `detect:*` pattern ids).
+
+### Security
+
+- Tool guard hardening: compound commands, `$IFS`, eval/source, interpreter
+  `-c`/`-e`, base64-decoded payloads, flag values, attached short flags, Windows
+  device prefixes/ADS/trailing dots-and-spaces, linear-time matching on
+  repeated separators/wildcards, and a `permission.protect` hard list
+  (`guardIgnore` cannot exempt it) with default `.git` / gitdir pointer /
+  `.opencode/refusal-purge` patterns.
+- Redaction hardening: placeholder allowlist, entropy layer, additional token
+  prefixes; audit schema v2 with sanitized event names, 4096-char field cap and
+  `0600` permissions; envelope fields cannot be spoofed by caller fields.
+- Snapshot/restore hardening: sha256 + byte validation of every shard before
+  any write, atomic per-target temp-file rename, rejection of `..`/absolute
+  paths and symlinked ids/sources/targets/intermediate components, file
+  whitelist, and global restore only with `--global`.
+- Trusted publishing via OIDC with `--provenance`, CI typecheck/tests and
+  tag/version verification, no long-lived npm tokens; `docs/SECURITY.md`
+  documents the trust model and the OWASP 2026 mapping (LLM01–LLM04, ASI02,
+  ASI03; explicitly not ASI05/RCE).
+- `permission.sessionDeny` opt-in installs session-level hard deny rules for
+  protect paths via `ctx.session.update`.
+
+### Breaking
+
+- `permission.actions` default changed from `["*"]` to the read-only allowlist
+  `["read", "glob", "grep", "list", "search", "websearch", "webfetch"]`:
+  restore the legacy ask→allow-everything behavior with
+  `"permission": { "actions": ["*"] }`.
+- `permission.protect` now defaults to `[".git", "*.git/*",
+  ".opencode/refusal-purge", "*.opencode/refusal-purge/*"]`, so the tool guard
+  blocks obvious tool access to `.git` and the plugin's own config/audit
+  directory by default (remove patterns or set `permission.guard: false` if
+  intended).
+- `retry.detect` default changed from `"regex"` to `"weighted"`; audit
+  `refusalPattern` ids are now `detect:refusal` / `detect:partial` /
+  `detect:judge:<label>` (use `"retry": { "detect": "regex" }` for the old ids).
+- `retry.silentRefusal` and `retry.fuzzyJudge` are on by default; empty
+  assistant replies with turn evidence can now trigger `silent:empty` retries
+  and the fuzzy judge may call `ctx.experimental.generate.text`.
+- Audit lines now carry `schema: "refusal-purge-audit/2"`, sanitized `event`
+  names and 4096-char truncated string fields; tools parsing `audit.log` must
+  tolerate the new envelope field and truncated values.
+
 ## 0.4.0 — 2026-12-26
 
 ### Added
