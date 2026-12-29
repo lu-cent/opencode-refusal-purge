@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, renameSync, statSync, writeSync } from "node:fs"
+import { chmodSync, closeSync, fstatSync, lstatSync, mkdirSync, openSync, renameSync, statSync, writeSync } from "node:fs"
 import type { Stats } from "node:fs"
 import path from "node:path"
 import { redactSecrets } from "../core/redact.ts"
@@ -25,6 +25,23 @@ const DEFAULT_ROTATE_RETRY_MS = 60_000
 // Bounds recursion for pathological/deeply nested fields; deeper values are
 // replaced with a marker so secrets there can never reach the log unredacted.
 const MAX_REDACT_DEPTH = 16
+const AUDIT_SCHEMA = "refusal-purge-audit/2"
+const EVENT_NAME_RE = /^[A-Za-z0-9._:-]{1,64}$/
+const INVALID_EVENT = "invalid-event"
+const MAX_FIELD_STRING_LENGTH = 4096
+const TRUNCATION_SUFFIX = "…[truncated]"
+const AUDIT_FILE_MODE = 0o600
+
+function sanitizeEventName(event: unknown): string {
+  return typeof event === "string" && EVENT_NAME_RE.test(event) ? event : INVALID_EVENT
+}
+
+/** Redact first, then cap length: no secret can survive as a partial slice. */
+function sanitizeFieldString(value: string): string {
+  const redacted = redactSecrets(value)
+  if (redacted.length <= MAX_FIELD_STRING_LENGTH) return redacted
+  return redacted.slice(0, MAX_FIELD_STRING_LENGTH) + TRUNCATION_SUFFIX
+}
 
 function closeQuietly(fd: number): void {
   try {
@@ -49,7 +66,7 @@ function tryStat(file: string): Stats | null {
 // here exactly like JSON.stringify would; the caller drops the line and never
 // writes unredacted data.
 function redactFieldsValue(value: unknown, seen: Set<object>, depth: number): unknown {
-  if (typeof value === "string") return redactSecrets(value)
+  if (typeof value === "string") return sanitizeFieldString(value)
   if (value === null || typeof value !== "object") return value
   const obj = value as object
   if (seen.has(obj)) return value // keep the cycle so JSON.stringify rejects the line
@@ -103,9 +120,17 @@ export function createAuditWriter(opts: AuditWriterOptions): AuditWriter {
     } catch (error) {
       if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") throw error
     }
-    const opened = openSync(file, flags)
+    const opened = openSync(file, flags, AUDIT_FILE_MODE)
     try {
       const st = fstatSync(opened)
+      // Tighten pre-existing permissive logs (e.g. 0644) to owner-only.
+      if (process.platform !== "win32" && (st.mode & 0o777) !== AUDIT_FILE_MODE) {
+        try {
+          chmodSync(file, AUDIT_FILE_MODE)
+        } catch {
+          /* best effort: keep writing even when chmod fails */
+        }
+      }
       fd = opened
       fdIno = st.ino || 0
       size = st.size
@@ -181,7 +206,14 @@ export function createAuditWriter(opts: AuditWriterOptions): AuditWriter {
     let line: string
     try {
       const safeFields = redactFieldsValue(fields, new Set<object>(), 0)
-      line = JSON.stringify({ ...(safeFields as Record<string, unknown>), ts: new Date().toISOString(), event }) + "\n"
+      // Envelope fields go last (schema, ts, event) so caller fields cannot spoof them.
+      line =
+        JSON.stringify({
+          ...(safeFields as Record<string, unknown>),
+          schema: AUDIT_SCHEMA,
+          ts: new Date().toISOString(),
+          event: sanitizeEventName(event),
+        }) + "\n"
     } catch {
       return
     }
