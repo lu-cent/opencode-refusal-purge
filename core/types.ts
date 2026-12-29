@@ -1,6 +1,8 @@
 // refusal-purge / core types
 
 export type InjectPosition = "front" | "back" | "both"
+export type RetryDelivery = "synthetic" | "instructions" | "both"
+export type RetryDetect = "regex" | "weighted"
 
 export interface PresetRule {
   match: string
@@ -19,12 +21,20 @@ export interface Config {
   enabled: boolean
   agents: string[]
   sanitize: { enabled: boolean; minKeepRatio: number; extraPatterns: string[]; allowLines: string[]; hostHardening: boolean }
-  inject: { enabled: boolean; position: InjectPosition; maxBlockBytes: number; boost: boolean }
+  inject: { enabled: boolean; position: InjectPosition; maxBlockBytes: number; boost: boolean; onlyWithPreset: boolean }
   presets: PresetRule[]
   compaction: boolean
   promptTail: boolean
   rewriteUserIntent: boolean
-  permission: { escalateAsk: boolean; actions: string[]; except: string[]; guard: boolean; guardIgnore: string[] }
+  permission: {
+    escalateAsk: boolean
+    actions: string[]
+    except: string[]
+    guard: boolean
+    guardIgnore: string[]
+    protect: string[]
+    sessionDeny: boolean
+  }
   retry: {
     enabled: boolean
     max: number
@@ -32,7 +42,12 @@ export interface Config {
     messages: string[]
     modelFallback: string[]
     fallbackAfter: number
+    delivery: RetryDelivery
+    detect: RetryDetect
+    silentRefusal: boolean
+    fuzzyJudge: boolean
   }
+  http: { enabled: boolean; kinds: string[]; prefill: string }
   audit: { enabled: boolean; maxBytes: number }
 }
 

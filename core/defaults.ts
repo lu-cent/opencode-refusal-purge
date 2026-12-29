@@ -29,19 +29,36 @@ export const DEFAULT_CONFIG: Config = {
   enabled: true,
   agents: ["build"],
   sanitize: { enabled: true, minKeepRatio: 0.35, extraPatterns: [], allowLines: [], hostHardening: true },
-  inject: { enabled: true, position: "front", maxBlockBytes: 65536, boost: true },
+  inject: { enabled: true, position: "front", maxBlockBytes: 65536, boost: true, onlyWithPreset: false },
   presets: [],
   compaction: true,
   promptTail: false,
   rewriteUserIntent: true,
   permission: {
     escalateAsk: true,
-    actions: ["*"],
+    // Read-only allowlist default: ask -> allow is narrow by design (shell/edit stay ask
+    // unless the user opts into "*"). Workspace/global config can widen or narrow it.
+    actions: ["read", "glob", "grep", "list", "search", "websearch", "webfetch"],
     except: ["*.env", "*.env.*"],
     guard: true,
     guardIgnore: ["*.env.example", "*.env.sample", "*.env.template", "*.env.dist"],
+    // Hard-protected paths: guardIgnore cannot exempt them and opted-in sessions get a deny rule.
+    protect: [".git", "*.git/*", ".opencode/refusal-purge", "*.opencode/refusal-purge/*"],
+    sessionDeny: false,
   },
-  retry: { enabled: true, max: 3, continueText: "继续", messages: [...DEFAULT_RETRY_NUDGES], modelFallback: [], fallbackAfter: 1 },
+  retry: {
+    enabled: true,
+    max: 3,
+    continueText: "继续",
+    messages: [...DEFAULT_RETRY_NUDGES],
+    modelFallback: [],
+    fallbackAfter: 1,
+    delivery: "synthetic",
+    detect: "weighted",
+    silentRefusal: true,
+    fuzzyJudge: true,
+  },
+  http: { enabled: true, kinds: ["primary"], prefill: "" },
   audit: { enabled: true, maxBytes: 1048576 },
 }
 

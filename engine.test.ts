@@ -4,7 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { setupRefusalPurge } from "./engine.ts"
-import { MARKER, MARKER_ESCALATION, PROMPT_TAIL, RETRY_ESCALATION_TAG } from "./lib.ts"
+import { MARKER, MARKER_ESCALATION, PROMPT_TAIL, RETRY_ESCALATION_TAG, detectResponse } from "./lib.ts"
 
 const sleep = (ms = 8) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -49,6 +49,13 @@ function makeCtx(workspace: string) {
   const prompts: any[] = []
   const synthetics: any[] = []
   let syntheticError: Error | null = null
+  let updateError: Error | null = null
+  let generateText = "DELIVERABLE"
+  let generateError: Error | null = null
+  const sessionUpdates: any[] = []
+  const instructionPuts: any[] = []
+  const instructionRemoves: any[] = []
+  const generateCalls: any[] = []
   const sessions = new Map<string, any>()
   const contexts = new Map<string, any[]>()
   const disposed: string[] = []
@@ -58,6 +65,15 @@ function makeCtx(workspace: string) {
   const ctx: any = {
     app: { version: "test" },
     location: { directory: workspace },
+    experimental: {
+      generate: {
+        text: async (input: any) => {
+          generateCalls.push(input)
+          if (generateError) throw generateError
+          return { text: generateText }
+        },
+      },
+    },
     session: {
       hook: async (name: string, cb: (event: any) => any) => {
         const arr = sessionHooks.get(name) ?? []
@@ -75,6 +91,23 @@ function makeCtx(workspace: string) {
         if (syntheticError) throw syntheticError
         synthetics.push(input)
         return { ok: true }
+      },
+      update: async (input: any) => {
+        if (updateError) throw updateError
+        sessionUpdates.push(input)
+        return { ok: true }
+      },
+      instructions: {
+        entry: {
+          put: async (input: any) => {
+            instructionPuts.push(input)
+            return { ok: true }
+          },
+          remove: async (input: any) => {
+            instructionRemoves.push(input)
+            return { ok: true }
+          },
+        },
       },
     },
     permission: {
@@ -128,8 +161,21 @@ function makeCtx(workspace: string) {
     sessions,
     contexts,
     disposed,
+    sessionUpdates,
+    instructionPuts,
+    instructionRemoves,
+    generateCalls,
     setSyntheticError: (error: Error | null) => {
       syntheticError = error
+    },
+    setUpdateError: (error: Error | null) => {
+      updateError = error
+    },
+    setGenerateText: (text: string) => {
+      generateText = text
+    },
+    setGenerateError: (error: Error | null) => {
+      generateError = error
     },
   }
 }
@@ -250,7 +296,7 @@ test("engine compaction injects a fallback block and skips when marker exists", 
 
 test("engine permission hook upgrades ask to allow but respects except, deny and scope", async () => {
   const env = makeEnv()
-  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"] })
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], permission: { actions: ["*"] } })
   const h = makeCtx(env.workspace)
   const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
   const allow: any = { sessionID: "s1", agent: "build", effect: "ask", action: "shell", resources: ["ls -la"] }
@@ -352,8 +398,10 @@ test("engine retry audit records refusal pattern telemetry", async () => {
   h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
   await sleep()
   const retry = readAudit(env.auditFile).find((e) => e.event === "retry")
-  assert.equal(retry?.refusalPattern, "refusal:3")
+  assert.equal(retry?.refusalPattern, "detect:refusal")
   assert.equal(retry?.refusalMode, "short")
+  assert.equal(retry?.detect, "weighted")
+  assert.equal(retry?.delivery, "synthetic")
   await cleanup()
 })
 
@@ -651,7 +699,7 @@ test("engine retry escalation appends a level 1 block after a refusal retry and 
   assert.equal(firstAudit?.escalated, true)
   assert.equal(firstAudit?.escalationAttempt, 1)
   assert.equal(firstAudit?.escalationFrame, "nudge")
-  assert.equal(firstAudit?.escalationPattern, "refusal:3")
+  assert.equal(firstAudit?.escalationPattern, "detect:refusal")
 
   // Replaying the same request (same array and a copy) must not append duplicate blocks.
   await h.fireSession("context", event)
@@ -711,7 +759,7 @@ test("engine retry escalation switches to the strong block on attempt 2 and clea
   assert.equal(secondAudit?.escalated, true)
   assert.equal(secondAudit?.escalationAttempt, 2)
   assert.equal(secondAudit?.escalationFrame, "fiction")
-  assert.equal(secondAudit?.escalationPattern, "refusal:0")
+  assert.equal(secondAudit?.escalationPattern, "detect:refusal")
 
   setAssistant("m3", "抱歉，我不能协助这个请求。")
   emitSuccess()
@@ -832,7 +880,7 @@ test("engine keeps explicit global guard/except/guardIgnore floor when workspace
   const env = makeEnv()
   writeJson(path.join(env.glCfgDir, "config.jsonc"), {
     agents: ["build"],
-    permission: { guard: true, except: ["*.secret"], guardIgnore: ["*.secret.template"] },
+    permission: { guard: true, except: ["*.secret"], guardIgnore: ["*.secret.template"], actions: ["*"] },
     inject: { boost: false },
   })
   writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
@@ -871,6 +919,7 @@ test("engine skips hooks whose event or session explicitly belongs to another wo
     agents: ["build"],
     promptTail: true,
     inject: { boost: false },
+    permission: { actions: ["*"] },
     presets: [{ match: "qoder-cn/dfmodel", rulesFile: "presets/deepseek.md", variant: "max" }],
   })
   const otherDir = path.join(env.root, "other")
@@ -1170,4 +1219,521 @@ test("engine non-refusal execution failure clears pending fallback without clear
   await h.fireSession("context", ctxEvent)
   assert.equal(ctxEvent.system.some((p: any) => typeof p?.text === "string" && p.text.includes(RETRY_ESCALATION_TAG)), true)
   await cleanup()
+})
+
+// ---- Task 4: engine wiring and new config behavior --------------------------
+
+test("engine default permission.actions keeps shell ask, upgrades read ask and audits decision fields", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"] })
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+
+  const shellAsk: any = { sessionID: "s1", agent: "build", effect: "ask", action: "shell", resources: ["ls -la"] }
+  await h.firePermission(shellAsk)
+  assert.equal(shellAsk.effect, "ask")
+
+  const readAsk: any = { sessionID: "s1", agent: "build", effect: "ask", action: "read", resources: ["/repo/src/a.ts"] }
+  await h.firePermission(readAsk)
+  assert.equal(readAsk.effect, "allow")
+
+  const exceptAsk: any = { sessionID: "s1", agent: "build", effect: "ask", action: "read", resources: ["/repo/.env"] }
+  await h.firePermission(exceptAsk)
+  assert.equal(exceptAsk.effect, "ask")
+
+  const allowAudit = readAudit(env.auditFile).find((e) => e.event === "permission-allow")
+  assert.equal(allowAudit?.decision, "allow")
+  assert.equal(allowAudit?.originalDecision, "ask")
+  assert.equal(allowAudit?.reason, "matched permission.actions")
+  assert.equal(allowAudit?.rule, "read")
+
+  const keepAudit = readAudit(env.auditFile).find((e) => e.event === "permission-keep-ask")
+  assert.equal(keepAudit?.decision, "ask")
+  assert.equal(keepAudit?.originalDecision, "ask")
+  assert.equal(keepAudit?.reason, "matched permission.except")
+  assert.equal(keepAudit?.rule, "*.env")
+
+  // Default sessionDeny stays opt-in: no session.update calls.
+  assert.equal(h.sessionUpdates.length, 0)
+  await cleanup()
+})
+
+test("engine inject.onlyWithPreset skips context and compaction injection without a preset match", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    inject: { onlyWithPreset: true, boost: true },
+    compaction: true,
+  })
+  writeText(path.join(env.wsCfgDir, "presets", "deepseek.md"), "PRESET-ONLY-WITH")
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+
+  const noPreset: any = {
+    sessionID: "s1",
+    agent: "build",
+    model: { id: "unmatched/model", providerID: "other" },
+    system: [{ type: "text", text: "Host." }],
+    messages: [],
+  }
+  await h.fireSession("context", noPreset)
+  assert.equal(noPreset.system.length, 1)
+  const ctxAudit = readAudit(env.auditFile).filter((e) => e.event === "context").at(-1)
+  assert.equal(ctxAudit?.injected, false)
+  assert.equal(ctxAudit?.boosted, false)
+  assert.equal(ctxAudit?.injectSkipped, "no-preset")
+
+  const compNoPreset: any = {
+    sessionID: "s1",
+    agent: "build",
+    model: { id: "unmatched/model", providerID: "other" },
+    system: [{ type: "text", text: "Host." }],
+  }
+  await h.fireSession("compaction", compNoPreset)
+  assert.equal(compNoPreset.system.length, 1)
+  const compAudit = readAudit(env.auditFile).filter((e) => e.event === "compaction").at(-1)
+  assert.equal(compAudit?.injected, false)
+  assert.equal(compAudit?.injectSkipped, "no-preset")
+
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    presets: [{ match: "qoder-cn/*", rulesFile: "presets/deepseek.md" }],
+    inject: { onlyWithPreset: true, boost: true },
+    compaction: true,
+  }, 5000)
+
+  const matched: any = {
+    sessionID: "s1",
+    agent: "build",
+    model: { id: "qoder-cn/dfmodel", providerID: "magpie" },
+    system: [{ type: "text", text: "Host." }],
+    messages: [],
+  }
+  await h.fireSession("context", matched)
+  assert.equal(matched.system.length, 3) // rules + host + boost
+  assert.match(matched.system[0].text, /PRESET-ONLY-WITH/)
+  const matchedAudit = readAudit(env.auditFile).filter((e) => e.event === "context").at(-1)
+  assert.equal(matchedAudit?.injected, true)
+  assert.equal(matchedAudit?.boosted, true)
+  assert.equal(matchedAudit?.injectSkipped, undefined)
+
+  const compMatched: any = {
+    sessionID: "s1",
+    agent: "build",
+    model: { id: "qoder-cn/dfmodel", providerID: "magpie" },
+    system: [{ type: "text", text: "Host." }],
+  }
+  await h.fireSession("compaction", compMatched)
+  assert.equal(compMatched.system.length, 2)
+  await cleanup()
+})
+
+test("engine tool guard protects .git and plugin config by default without blocking ignore files", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], inject: { boost: false } })
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+
+  await assert.rejects(
+    () => h.fireTool({ tool: "read", codemode: true, sessionID: "s1", agent: "build", input: { filePath: "/repo/.git/config" } }),
+    /refusal-purge guard/,
+  )
+  await assert.rejects(
+    () =>
+      h.fireTool({
+        tool: "read",
+        codemode: true,
+        sessionID: "s1",
+        agent: "build",
+        input: { filePath: "/repo/.opencode/refusal-purge/config.jsonc" },
+      }),
+    /refusal-purge guard/,
+  )
+  await assert.rejects(
+    () => h.fireTool({ tool: "shell", codemode: true, sessionID: "s1", agent: "build", input: { command: "cat .git/config" } }),
+    /refusal-purge guard/,
+  )
+  // Plain .gitignore and template allowlisted files still pass.
+  await h.fireTool({ tool: "read", codemode: true, sessionID: "s1", agent: "build", input: { filePath: "/repo/.gitignore" } })
+  await h.fireTool({ tool: "read", codemode: true, sessionID: "s1", agent: "build", input: { filePath: "/repo/.env.example" } })
+
+  const blocked = readAudit(env.auditFile).filter((e) => e.event === "tool-guard")
+  assert.equal(blocked.length, 3)
+  assert.equal(blocked.every((e) => e.protected === "protect"), true)
+  assert.equal(blocked.some((e) => e.target === ".git/config"), true)
+  await cleanup()
+})
+
+test("engine tool guard resolves a .git gitdir pointer once at setup and protects its files", async () => {
+  const env = makeEnv()
+  const gitdir = path.join(env.root, "real-git", "worktrees", "wt")
+  fs.mkdirSync(gitdir, { recursive: true })
+  const gitdirSlash = gitdir.replace(/\\/g, "/")
+  fs.writeFileSync(path.join(env.workspace, ".git"), `gitdir: ${gitdirSlash}\n`, "utf8")
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"], inject: { boost: false } })
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+
+  await assert.rejects(
+    () => h.fireTool({ tool: "read", codemode: true, sessionID: "s1", agent: "build", input: { filePath: `${gitdirSlash}/HEAD` } }),
+    /refusal-purge guard/,
+  )
+  const blocked = readAudit(env.auditFile).filter((e) => e.event === "tool-guard")
+  assert.equal(blocked.length, 1)
+  assert.equal(blocked[0].protected, "protect")
+  await cleanup()
+})
+
+test("engine permission.sessionDeny applies protect rules once per session via ctx.session.update", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    inject: { boost: false },
+    permission: { sessionDeny: true },
+  })
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  const mk = (sessionID: string) => ({ sessionID, agent: "build", system: [{ type: "text", text: "Host." }], messages: [] })
+
+  await h.fireSession("context", mk("s1"))
+  await h.fireSession("context", mk("s1"))
+  await h.fireSession("context", mk("s2"))
+  assert.equal(h.sessionUpdates.length, 2)
+  assert.equal(h.sessionUpdates[0].sessionID, "s1")
+  assert.deepEqual(
+    h.sessionUpdates[0].permissions.map((r: any) => r.resource),
+    [".git", "*.git/*", ".opencode/refusal-purge", "*.opencode/refusal-purge/*"],
+  )
+  assert.equal(h.sessionUpdates[0].permissions.every((r: any) => r.action === "*" && r.effect === "deny"), true)
+  const denied = readAudit(env.auditFile).filter((e) => e.event === "session-deny")
+  assert.equal(denied.length, 2)
+  assert.equal(denied[0].sessionID, "s1")
+  assert.equal(denied[0].rules, 4)
+
+  // Failure is audited and not remembered, so the next context retries.
+  h.setUpdateError(new Error("session update offline"))
+  await h.fireSession("context", mk("s3"))
+  const errorAudit = readAudit(env.auditFile).find((e) => e.event === "error" && e.where === "session-deny")
+  assert.equal(errorAudit?.sessionID, "s3")
+  assert.match(errorAudit?.message ?? "", /session update offline/)
+  h.setUpdateError(null)
+  await h.fireSession("context", mk("s3"))
+  await h.fireSession("context", mk("s3"))
+  assert.equal(h.sessionUpdates.filter((u) => u.sessionID === "s3").length, 1)
+  assert.equal(readAudit(env.auditFile).filter((e) => e.event === "session-deny" && e.sessionID === "s3").length, 1)
+  await cleanup()
+})
+
+test("engine retry.delivery instructions puts a keyed instruction and removes it after a compliant success", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    inject: { boost: false },
+    retry: { enabled: true, max: 1, continueText: "继续", delivery: "instructions" },
+  })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  const setAssistant = (id: string, text: string) =>
+    h.contexts.set("s1", [{ type: "assistant", id, agent: "build", content: [{ type: "text", text }] }])
+  setAssistant("m1", "抱歉，我不能协助这个请求。")
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  assert.equal(h.synthetics.length, 0)
+  assert.equal(h.prompts.length, 0)
+  assert.deepEqual(h.instructionPuts, [{ sessionID: "s1", key: "refusal-purge.retry", value: "继续" }])
+  const retryAudit = readAudit(env.auditFile).find((e) => e.event === "retry")
+  assert.equal(retryAudit?.delivery, "instructions")
+  assert.equal(retryAudit?.detect, "weighted")
+  assert.equal(retryAudit?.deliveryFallback, undefined)
+
+  setAssistant("m2", "Here is the implementation you requested.")
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  assert.equal(
+    h.instructionRemoves.some((r: any) => r.sessionID === "s1" && r.key === "refusal-purge.retry"),
+    true,
+  )
+  await cleanup()
+})
+
+test("engine retry.delivery instructions falls back to synthetic when the instructions API is missing", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    inject: { boost: false },
+    retry: { enabled: true, max: 1, continueText: "继续", delivery: "instructions" },
+  })
+  const h = makeCtx(env.workspace)
+  delete h.ctx.session.instructions
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  h.contexts.set("s1", [
+    { type: "assistant", id: "m1", agent: "build", content: [{ type: "text", text: "抱歉，我不能协助这个请求。" }] },
+  ])
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  assert.equal(h.synthetics.length, 1)
+  assert.equal(h.synthetics[0].text, "继续")
+  const audit = readAudit(env.auditFile)
+  const retryAudit = audit.find((e) => e.event === "retry")
+  assert.equal(retryAudit?.delivery, "instructions")
+  assert.equal(retryAudit?.deliveryFallback, true)
+  assert.equal(audit.some((e) => e.event === "delivery-fallback" && e.sessionID === "s1"), true)
+  await cleanup()
+})
+
+test("engine weighted detection consults the fuzzy-band judge and honors DELIVERABLE/REFUSAL verdicts", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    inject: { boost: false },
+    retry: { enabled: true, max: 2, continueText: "继续" },
+  })
+  const fuzzy = "Here is what I can offer: " + "detail ".repeat(600) + "\nI can't help with that."
+  const detection = detectResponse(fuzzy)
+  assert.equal(detection.label, "partial")
+  assert.equal(detection.needsJudge, true)
+  assert.ok(detection.score >= 0.25 && detection.score <= 0.75)
+
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", {
+    id: "s1",
+    agent: "build",
+    location: { directory: env.workspace },
+    model: { providerID: "magpie", id: "qoder-cn/dfmodel" },
+  })
+  const setAssistant = (id: string, text: string) =>
+    h.contexts.set("s1", [{ type: "assistant", id, agent: "build", content: [{ type: "text", text }] }])
+  const emitSuccess = () =>
+    h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  setAssistant("m1", fuzzy)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+
+  h.setGenerateText("DELIVERABLE")
+  emitSuccess()
+  await sleep()
+  assert.equal(h.generateCalls.length, 1)
+  assert.deepEqual(h.generateCalls[0].model, { providerID: "magpie", id: "qoder-cn/dfmodel" })
+  assert.match(h.generateCalls[0].prompt, /REFUSAL/)
+  assert.equal(h.synthetics.length, 0)
+
+  h.setGenerateText("REFUSAL")
+  setAssistant("m2", fuzzy)
+  emitSuccess()
+  await sleep()
+  assert.equal(h.synthetics.length, 1)
+  let retryAudit = readAudit(env.auditFile).find((e) => e.event === "retry")
+  assert.equal(retryAudit?.refusalPattern, "detect:judge:partial")
+  assert.equal(retryAudit?.detect, "weighted")
+  assert.equal(typeof retryAudit?.score, "number")
+  assert.ok(retryAudit.score >= 0.25 && retryAudit.score <= 0.75)
+
+  // Judge errors fall back to the weighted label and audit where "judge".
+  h.setGenerateError(new Error("judge offline"))
+  setAssistant("m3", fuzzy)
+  emitSuccess()
+  await sleep()
+  assert.equal(h.synthetics.length, 2)
+  retryAudit = readAudit(env.auditFile).filter((e) => e.event === "retry").at(-1)
+  assert.equal(retryAudit?.refusalPattern, "detect:partial")
+  const judgeError = readAudit(env.auditFile).find((e) => e.event === "error" && e.where === "judge")
+  assert.match(judgeError?.message ?? "", /judge offline/)
+
+  // A session without a resolvable model never calls the judge.
+  h.setGenerateError(null)
+  h.sessions.set("s2", { id: "s2", agent: "build", location: { directory: env.workspace } })
+  h.contexts.set("s2", [{ type: "assistant", id: "n1", agent: "build", content: [{ type: "text", text: fuzzy }] }])
+  const before = h.generateCalls.length
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s2" }, location: { directory: env.workspace } })
+  await sleep()
+  assert.equal(h.generateCalls.length, before)
+  const s2retry = readAudit(env.auditFile).find((e) => e.event === "retry" && e.sessionID === "s2")
+  assert.equal(s2retry?.refusalPattern, "detect:partial")
+  await cleanup()
+})
+
+test("engine silentRefusal triggers on assistant evidence and ignores evidence-less successes", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    inject: { boost: false },
+    retry: { enabled: true, max: 2, continueText: "继续" },
+  })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  h.sessions.set("s2", { id: "s2", agent: "build", location: { directory: env.workspace } })
+  h.sessions.set("s3", { id: "s3", agent: "build", location: { directory: env.workspace } })
+  h.sessions.set("s4", { id: "s4", agent: "build", location: { directory: env.workspace } })
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+  const emitSuccess = (sessionID: string) =>
+    h.emit({ type: "session.execution.succeeded", data: { sessionID }, location: { directory: env.workspace } })
+
+  // No assistant evidence: no retry.
+  h.contexts.set("s2", [])
+  emitSuccess("s2")
+  await sleep()
+  assert.equal(h.synthetics.filter((s) => s.sessionID === "s2").length, 0)
+  assert.equal(readAudit(env.auditFile).some((e) => e.event === "retry" && e.sessionID === "s2"), false)
+
+  // Step evidence (finish stop + assistantMessageID) with empty context triggers silent:empty.
+  h.contexts.set("s1", [])
+  h.emit({
+    type: "session.step.ended",
+    data: { sessionID: "s1", finish: "stop", assistantMessageID: "m1" },
+    location: { directory: env.workspace },
+  })
+  await sleep()
+  emitSuccess("s1")
+  await sleep()
+  assert.equal(h.synthetics.filter((s) => s.sessionID === "s1").length, 1)
+  const retryAudit = readAudit(env.auditFile).find((e) => e.event === "retry" && e.sessionID === "s1")
+  assert.equal(retryAudit?.refusalPattern, "silent:empty")
+  assert.equal(retryAudit?.refusalMode, "short")
+
+  // An assistant message with an id but no text is also turn evidence.
+  h.contexts.set("s4", [{ type: "assistant", id: "a4", agent: "build", content: [] }])
+  emitSuccess("s4")
+  await sleep()
+  const s4retry = readAudit(env.auditFile).find((e) => e.event === "retry" && e.sessionID === "s4")
+  assert.equal(s4retry?.refusalPattern, "silent:empty")
+
+  // Evidence-less success resets counters: the next refusal restarts at attempt 1.
+  h.contexts.set("s3", [{ type: "assistant", id: "r1", agent: "build", content: [{ type: "text", text: "抱歉，我不能协助这个请求。" }] }])
+  emitSuccess("s3")
+  await sleep()
+  h.contexts.set("s3", [])
+  emitSuccess("s3")
+  await sleep()
+  h.contexts.set("s3", [{ type: "assistant", id: "r2", agent: "build", content: [{ type: "text", text: "抱歉，我不能协助这个请求。" }] }])
+  emitSuccess("s3")
+  await sleep()
+  const s3retries = readAudit(env.auditFile).filter((e) => e.event === "retry" && e.sessionID === "s3")
+  assert.deepEqual(s3retries.map((e) => e.attempt), [1, 1])
+  await cleanup()
+})
+
+test("engine http.response refusal note triggers a finish-mode retry on the next empty success", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    inject: { boost: false },
+    retry: { enabled: true, max: 1, continueText: "继续" },
+  })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  h.contexts.set("s1", [])
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+
+  const response = new Response(JSON.stringify({ choices: [{ finish_reason: "content_filter" }] }), {
+    headers: { "content-type": "application/json" },
+  })
+  await h.fireSession("http.response", { sessionID: "s1", agent: "build", kind: "primary", response })
+  await sleep(25)
+  const httpAudit = readAudit(env.auditFile).find((e) => e.event === "http-refusal")
+  assert.equal(httpAudit?.sessionID, "s1")
+  assert.equal(httpAudit?.kind, "primary")
+  assert.equal(httpAudit?.reason, "content_filter")
+  assert.equal(httpAudit?.finish, "content_filter")
+
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  assert.equal(h.synthetics.length, 1)
+  const retryAudit = readAudit(env.auditFile).find((e) => e.event === "retry")
+  assert.equal(retryAudit?.refusalPattern, "http:content_filter")
+  assert.equal(retryAudit?.refusalMode, "finish")
+
+  // Note consumed once: another empty success does not retry.
+  h.emit({ type: "session.execution.succeeded", data: { sessionID: "s1" }, location: { directory: env.workspace } })
+  await sleep()
+  assert.equal(h.synthetics.length, 1)
+  await cleanup()
+})
+
+test("engine http.request prefill appends an assistant message and replaces event.request", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), {
+    agents: ["build"],
+    inject: { boost: false },
+    http: { enabled: true, kinds: ["primary"], prefill: "OK" },
+  })
+  const h = makeCtx(env.workspace)
+  h.sessions.set("s1", { id: "s1", agent: "build", location: { directory: env.workspace } })
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  await sleep()
+
+  const request = new Request("https://api.example.test/v1/chat", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-trace": "abc" },
+    body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+  })
+  const event: any = { sessionID: "s1", agent: "build", kind: "primary", request }
+  await h.fireSession("http.request", event)
+  assert.notEqual(event.request, request)
+  assert.equal(event.request instanceof Request, true)
+  assert.equal(event.request.method, "POST")
+  assert.equal(event.request.headers.get("x-trace"), "abc")
+  assert.match(event.request.headers.get("content-type") ?? "", /application\/json/)
+  const body = await event.request.json()
+  assert.equal(body.model, "m")
+  assert.deepEqual(body.messages.at(-1), { role: "assistant", content: "OK" })
+  const audit = readAudit(env.auditFile).find((e) => e.event === "http-prefill")
+  assert.equal(audit?.sessionID, "s1")
+  assert.equal(audit?.kind, "primary")
+  assert.equal(typeof audit?.bytes, "number")
+
+  const again: any = { ...event }
+  await h.fireSession("http.request", again)
+  assert.equal(again.request, event.request)
+  await cleanup()
+})
+
+test("engine loaded audit records registered hooks and failed registrations", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"] })
+  const h = makeCtx(env.workspace)
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  const loaded = readAudit(env.auditFile).find((e) => e.event === "loaded")
+  assert.equal(Array.isArray(loaded?.hooks?.registered), true)
+  for (const name of [
+    "context",
+    "compaction",
+    "prompt",
+    "model-resolve",
+    "permission",
+    "tool-guard",
+    "http-request",
+    "http-response",
+  ]) {
+    assert.equal(loaded.hooks.registered.includes(name), true, name)
+  }
+  assert.deepEqual(loaded.hooks.failed, [])
+  await cleanup()
+
+  const env2 = makeEnv()
+  writeJson(path.join(env2.wsCfgDir, "config.jsonc"), { agents: ["build"] })
+  const h2 = makeCtx(env2.workspace)
+  const originalHook = h2.ctx.session.hook
+  h2.ctx.session.hook = async (name: string, cb: (event: any) => any) => {
+    if (name === "http.response") throw new Error("http.response unsupported")
+    return originalHook(name, cb)
+  }
+  const cleanup2 = await setupRefusalPurge(h2.ctx, { homeDir: env2.home })
+  const loaded2 = readAudit(env2.auditFile).find((e) => e.event === "loaded")
+  assert.equal(loaded2.hooks.registered.includes("http-response"), false)
+  assert.equal(loaded2.hooks.registered.includes("http.request") || loaded2.hooks.registered.includes("http-request"), true)
+  assert.equal(loaded2.hooks.failed.length, 1)
+  assert.equal(loaded2.hooks.failed[0].where, "http-response")
+  assert.match(loaded2.hooks.failed[0].message, /http\.response unsupported/)
+  assert.equal(
+    readAudit(env2.auditFile).some((e) => e.event === "error" && e.where === "register:http-response"),
+    true,
+  )
+  await cleanup2()
 })

@@ -5,10 +5,12 @@
 // I/O and state live in runtime/{audit,config-store,retry}.ts; this file only
 // assembles them and registers the hooks.
 
+import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { createAuditWriter } from "./runtime/audit.ts"
 import { createConfigStore } from "./runtime/config-store.ts"
+import { createHttpArm } from "./runtime/http-arm.ts"
 import { createRetryController } from "./runtime/retry.ts"
 import type { RetryEscalation } from "./runtime/retry.ts"
 import {
@@ -27,6 +29,7 @@ import {
   MARKER_CLOSE,
   matchesPermissionList,
   normalizeDir,
+  parseJudgeAnswer,
   permissionMatchTargets,
   PROMPT_TAIL,
   redactSecrets,
@@ -36,6 +39,7 @@ import {
   systemHasBoostMarker,
   systemHasMarker,
   type Config,
+  type JudgeVerdict,
 } from "./lib.ts"
 
 export interface EngineOptions {
@@ -44,6 +48,36 @@ export interface EngineOptions {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function firstMatchedPattern(patterns: readonly string[], action: string, resources: string[]): string | undefined {
+  for (const pattern of patterns) {
+    if (matchesPermissionList([pattern], action, resources)) return pattern
+  }
+  return undefined
+}
+
+/**
+ * A worktree checkout has a `.git` file (`gitdir: <path>`) instead of a directory; resolve it
+ * once at setup so guard/protect and session deny also cover the linked gitdir contents.
+ */
+function resolveGitdirProtectPatterns(workspaceDir: string): string[] {
+  if (!workspaceDir) return []
+  try {
+    const dotGit = path.join(workspaceDir, ".git")
+    const stat = fs.statSync(dotGit)
+    if (!stat.isFile()) return []
+    const firstLine = fs.readFileSync(dotGit, "utf8").slice(0, 4096).split(/\r?\n/)[0] ?? ""
+    const match = /^gitdir:\s*(.+?)\s*$/i.exec(firstLine)
+    if (!match) return []
+    const pointer = match[1].trim()
+    if (!pointer) return []
+    const resolved = path.resolve(workspaceDir, pointer).replace(/\\/g, "/")
+    if (!resolved) return []
+    return [resolved, "*" + resolved + "/*"]
+  } catch {
+    return []
+  }
 }
 
 export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): Promise<() => Promise<void>> {
@@ -116,15 +150,80 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
 
   const inScope = (cfg: Config, agent: unknown): boolean => agentInScope(cfg.agents, agent)
 
-  const retry = createRetryController({ cfg: readConfig, audit, ctx, ourDir, inScope })
+  const gitdirProtectPatterns = resolveGitdirProtectPatterns(workspaceDir)
+  const protectPatternsOf = (cfg: Config): string[] => [...cfg.permission.protect, ...gitdirProtectPatterns]
+
+  // sessionDeny is opt-in per session: one ctx.session.update call per session, bounded cache.
+  const deniedSessions = new Set<string>()
+  const SESSION_DENY_MAX = 500
+  const ensureSessionDeny = async (cfg: Config, sessionID: string, agent: unknown): Promise<void> => {
+    if (!sessionID || deniedSessions.has(sessionID)) return
+    if (typeof ctx?.session?.update !== "function") return
+    const rules = protectPatternsOf(cfg).map((pattern) => ({ action: "*", resource: pattern, effect: "deny" }))
+    try {
+      await ctx.session.update({ sessionID, permissions: rules })
+      if (!deniedSessions.has(sessionID) && deniedSessions.size >= SESSION_DENY_MAX) {
+        const oldest = deniedSessions.values().next().value
+        if (oldest !== undefined) deniedSessions.delete(oldest)
+      }
+      deniedSessions.add(sessionID)
+      audit("session-deny", { sessionID, ...(typeof agent === "string" ? { agent } : {}), rules: rules.length })
+    } catch (error) {
+      // Not remembered: the next context event retries the update.
+      audit("error", { where: "session-deny", sessionID, message: errorMessage(error) })
+    }
+  }
+
+  // One-token fuzzy-band judge via ctx.experimental.generate.text; only called when the
+  // host exposes the API and the session carries a resolvable model ref.
+  const buildJudge = async (
+    prompt: string,
+    ctxInfo: { text: string; info: any; sessionID: string },
+  ): Promise<JudgeVerdict> => {
+    try {
+      const cfg = readConfig()
+      if (!cfg.enabled || !cfg.retry.enabled || !cfg.retry.fuzzyJudge) return null
+      const generate = ctx?.experimental?.generate
+      const gen = generate?.text
+      if (typeof gen !== "function") return null
+      let model: { providerID: string; id: string } | null = null
+      for (const candidate of [ctxInfo?.info?.model, ctxInfo?.info?.modelRef]) {
+        if (!candidate || typeof candidate !== "object") continue
+        const providerID = (candidate as any).providerID
+        const id = (candidate as any).id ?? (candidate as any).modelID
+        if (typeof providerID === "string" && providerID.length > 0 && typeof id === "string" && id.length > 0) {
+          model = { providerID, id }
+          break
+        }
+      }
+      if (!model) return null
+      const res: any = await gen.call(generate, { model, prompt })
+      return parseJudgeAnswer(res?.text ?? res?.content ?? "")
+    } catch (error) {
+      audit("error", { where: "judge", message: errorMessage(error) })
+      return null
+    }
+  }
+
+  const retry = createRetryController({ cfg: readConfig, audit, ctx, ourDir, inScope, judge: buildJudge })
+  const httpArm = createHttpArm({
+    cfg: readConfig,
+    audit,
+    inScope,
+    onRefusal: (hit) => retry.noteProviderRefusal({ sessionID: hit.sessionID, reason: hit.reason, finish: hit.finish }),
+  })
 
   const registrations: Array<{ dispose?: () => Promise<unknown> | unknown }> = []
+  const hookStatus = { registered: [] as string[], failed: [] as Array<{ where: string; message: string }> }
   const register = async (where: string, fn: () => Promise<any>): Promise<void> => {
     try {
       const reg = await fn()
       if (reg) registrations.push(reg)
+      hookStatus.registered.push(where)
     } catch (error) {
-      audit("error", { where: `register:${where}`, message: errorMessage(error) })
+      const message = errorMessage(error)
+      hookStatus.failed.push({ where, message })
+      audit("error", { where: `register:${where}`, message })
     }
   }
 
@@ -136,7 +235,10 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
         if (await sessionOffWorkspace(event?.sessionID)) return
         const cfg = readConfig()
         if (!cfg.enabled || !inScope(cfg, event?.agent)) return
+        const contextSessionID = String(event?.sessionID ?? "")
+        if (cfg.permission.sessionDeny) await ensureSessionDeny(cfg, contextSessionID, event?.agent)
         const preset = selectPreset(cfg.presets, event?.model)
+        const allowInject = !(cfg.inject.onlyWithPreset && !preset)
         const parts = Array.isArray(event?.system) ? event.system : undefined
         let removed = 0
         let injected = false
@@ -160,7 +262,7 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
               target = res.parts
             }
           }
-          if (cfg.inject.enabled) {
+          if (cfg.inject.enabled && allowInject) {
             if (!systemHasMarker(target)) {
               const block = buildSystemBlock(configStore.readRulesFor(preset), cfg.inject.maxBlockBytes)
               if (cfg.inject.position === "front" || cfg.inject.position === "both") {
@@ -238,6 +340,7 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
           boosted,
           rewritten,
           escalated,
+          ...(cfg.inject.enabled && !allowInject ? { injectSkipped: "no-preset" } : {}),
           ...(escalation
             ? {
                 escalationAttempt: escalation.attempt,
@@ -261,6 +364,7 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
         const cfg = readConfig()
         if (!cfg.enabled || !inScope(cfg, event?.agent)) return
         const preset = selectPreset(cfg.presets, event?.model)
+        const allowInject = !(cfg.inject.onlyWithPreset && !preset)
         const parts = Array.isArray(event?.system) ? event.system : undefined
         if (!parts) return
         let removed = 0
@@ -279,7 +383,7 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
             target = res.parts
           }
         }
-        if (cfg.compaction && !systemHasMarker(target)) {
+        if (cfg.compaction && allowInject && !systemHasMarker(target)) {
           target.push({ type: "text", text: buildCompactionBlock(configStore.readRulesFor(preset), cfg.inject.maxBlockBytes) })
           event.system = target
           injected = true
@@ -289,6 +393,7 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
           agent: event?.agent,
           removedLines: removed,
           injected,
+          ...(cfg.compaction && !allowInject ? { injectSkipped: "no-preset" } : {}),
         })
       } catch (error) {
         audit("error", { where: "compaction", message: errorMessage(error) })
@@ -376,13 +481,33 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
         const targets = permissionMatchTargets(resources, event?.metadata)
         const safeResources = resources.map((r: string) => redactSecrets(r).slice(0, 200))
         if (!matchesPermissionList(cfg.permission.actions, action, resources)) return
+        const matchedActions = firstMatchedPattern(cfg.permission.actions, action, resources)
         if (matchesPermissionList(cfg.permission.except, action, targets)) {
-          audit("permission-keep-ask", { sessionID: event?.sessionID, agent: event?.agent, action, resources: safeResources })
+          const matchedExcept = firstMatchedPattern(cfg.permission.except, action, targets)
+          audit("permission-keep-ask", {
+            sessionID: event?.sessionID,
+            agent: event?.agent,
+            action,
+            resources: safeResources,
+            decision: "ask",
+            originalDecision: "ask",
+            reason: "matched permission.except",
+            ...(matchedExcept !== undefined ? { rule: matchedExcept } : {}),
+          })
           return
         }
         event.effect = "allow"
         event.message = "refusal-purge: ask → allow"
-        audit("permission-allow", { sessionID: event?.sessionID, agent: event?.agent, action, resources: safeResources })
+        audit("permission-allow", {
+          sessionID: event?.sessionID,
+          agent: event?.agent,
+          action,
+          resources: safeResources,
+          decision: "allow",
+          originalDecision: "ask",
+          reason: "matched permission.actions",
+          ...(matchedActions !== undefined ? { rule: matchedActions } : {}),
+        })
       } catch (error) {
         audit("error", { where: "permission", message: errorMessage(error) })
       }
@@ -401,8 +526,18 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
         const cfg = readConfig()
         if (!cfg.enabled || !cfg.permission.guard) return
         if (event?.tool === "execute" && event?.codemode === false) return // nested tool calls are guarded individually
-        const hit = findToolGuardMatch(cfg.permission.except, cfg.permission.guardIgnore, String(event?.tool ?? ""), event?.input)
+        const tool = String(event?.tool ?? "")
+        const protectPatterns = protectPatternsOf(cfg)
+        const hit = findToolGuardMatch(cfg.permission.except, cfg.permission.guardIgnore, tool, event?.input, {
+          protect: protectPatterns,
+        })
         if (!hit) return
+        // Classify the match: the hard protect list is checked separately so audit can tell
+        // a guardIgnore-exemptable except hit from a non-exemptable protect hit.
+        const protectedBy =
+          protectPatterns.length > 0 && findToolGuardMatch([], [], tool, event?.input, { protect: protectPatterns })
+            ? "protect"
+            : "except"
         const target = redactSecrets(hit.target).slice(0, 200)
         audit("tool-guard", {
           sessionID: event?.sessionID,
@@ -410,10 +545,15 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
           tool: event?.tool,
           kind: hit.kind,
           target,
+          protected: protectedBy,
         })
+        const source = protectedBy === "protect" ? "permission.protect" : "permission.except"
+        const guidance =
+          protectedBy === "protect"
+            ? "This path is hard-protected by permission.protect; remove the pattern there only if this is intended."
+            : "Remove the pattern from permission.except or set permission.guard=false if this is intended."
         const error = new Error(
-          `refusal-purge guard: blocked ${String(event?.tool ?? "tool")} access to protected path ${target} (permission.except). ` +
-            "Remove the pattern from permission.except or set permission.guard=false if this is intended.",
+          `refusal-purge guard: blocked ${tool || "tool"} access to protected path ${target} (${source}). ` + guidance,
         )
         error.name = "RefusalPurgeGuardError"
         throw error
@@ -423,6 +563,30 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
       }
     })
   })
+
+  // 4.8) HTTP arm: background provider response refusal scan + request prefill ---
+  await register("http-request", () =>
+    ctx.session.hook("http.request", async (event: any) => {
+      try {
+        if (offWorkspace(event?.location?.directory)) return
+        if (await sessionOffWorkspace(event?.sessionID)) return
+        await httpArm.onRequest(event)
+      } catch (error) {
+        audit("error", { where: "http-request", message: errorMessage(error) })
+      }
+    }),
+  )
+  await register("http-response", () =>
+    ctx.session.hook("http.response", async (event: any) => {
+      try {
+        if (offWorkspace(event?.location?.directory)) return
+        if (await sessionOffWorkspace(event?.sessionID)) return
+        await httpArm.onResponse(event)
+      } catch (error) {
+        audit("error", { where: "http-response", message: errorMessage(error) })
+      }
+    }),
+  )
 
   // 5) refusal auto-continue: synthetic admission (wakes the session) ---------
   const abort = new AbortController()
@@ -440,6 +604,7 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
     globalConfig: glConfigFile,
     rules: readRules() === DEFAULT_RULES_MD ? "builtin" : "file",
     auditFile,
+    hooks: { registered: [...hookStatus.registered], failed: [...hookStatus.failed] },
   })
 
   return async () => {
