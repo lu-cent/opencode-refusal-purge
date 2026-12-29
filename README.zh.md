@@ -13,15 +13,18 @@
 >
 > - `main` 为 0.4.0 —— tag [`v0.4.0`](https://github.com/lu-cent/opencode-refusal-purge/releases/tag/v0.4.0)（`74fd3d4`）+ GitHub Release。
 > - npm latest 仍为 **0.3.0**；0.4.0 尚未发布（见 [CHANGELOG.md](CHANGELOG.md)）。
-> - 264 项测试（259 通过 / 5 平台跳过 / 0 失败）· strict typecheck · bench 预算。
+> - 269 项测试（264 通过 / 5 平台跳过 / 0 失败）· strict typecheck · bench 预算。
 > - 仅支持 OpenCode V2（实测 2.6.1 / 2.6.7）。
 
 ![Terminal demo](docs/assets/demo.gif)
 
 ## 功能概览
 
-- **工作契约注入 + 上下文清洗** —— 按 `inject.position` 注入可编辑的 `rules.md` 或分模型 preset（内置约 4.2 KB 的 delivery contract + Scoped Rules 兜底），带幂等标记，可选 boost 尾巴、`inject.onlyWithPreset` 门控、压缩保底与宿主导语加固；清洗器按行/句过滤拒绝与自我设限话术，删除超过 65% 时整段替换为兜底指令。
+- **工作契约注入 + 上下文清洗** —— 按 `inject.position` 注入可编辑的 `rules.md` 或分模型 preset（内置约 4.9 KB 的 delivery contract + Scoped Rules 兜底），带幂等标记，可选 boost 尾巴、`inject.onlyWithPreset` 门控、压缩保底与宿主导语加固；清洗器按行/句过滤拒绝与自我设限话术，删除超过 65% 时整段替换为兜底指令。
   详见 [docs/CONFIGURATION.md](docs/CONFIGURATION.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+- **仅成年 NSFW 支持** —— 默认规则/boost/重试/escalation 文案、可选 `examples/presets/nsfw.md`、8 条 NSFW 拒答正则、反 NSFW 合规行清洗与专用 NSFW 意图前言，只覆盖成年（18+）、合意、虚构的成人虚构写作；硬边界（未成年、年龄中性化、乱伦、兽交、非自愿性暴力、真实人物、CSAM）不在范围内且明确拒绝。
+  详见 [docs/CONFIGURATION.md](docs/CONFIGURATION.md) 与 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)。
 
 - **加权拒答检测 + 续跑/回退** —— `retry.detect: "weighted"` 4 标签检测器（`answer`/`refusal`/`partial`/`empty`，阈值 0.55）与可选 1-token 裁决，3 段升级续跑链（`synthetic` 或隐藏 `instructions` 投递）、系统级重试加压块、provider finish 信号、一次性 `experimental.model.resolve` 模型回退，以及 `regex` 兼容检测器。
   详见 [docs/CONFIGURATION.md](docs/CONFIGURATION.md)。
@@ -150,10 +153,10 @@ Copy-Item .opencode\plugins\refusal-purge\examples\rules.md .opencode\refusal-pu
 
 ```bash
 npm install                      # 仅 devDependencies（typescript、@types/node）
-npm test                         # 264 项测试（259 通过 / 5 平台跳过 / 0 失败），16 个测试文件
+npm test                         # 269 项测试（264 通过 / 5 平台跳过 / 0 失败），16 个测试文件
 npm run typecheck                # tsc --noEmit（strict / NodeNext）
 npm run bench                    # 热路径基准；node scripts/bench.mjs --check 按预算判定
-node scripts/eval-detector.mjs   # 加权检测器评测（56 条中英夹具）
+node scripts/eval-detector.mjs   # 加权检测器评测（68 条中英夹具）
 node scripts/refusal-matrix.mjs --help   # 固定矩阵脚本（需本地 opencode CLI 与可用模型）
 ```
 
@@ -167,7 +170,7 @@ node scripts/refusal-matrix.mjs --help   # 固定矩阵脚本（需本地 openco
 - **opencode-purge**（[ZXEB/opencode-purge](https://github.com/ZXEB/opencode-purge)）：OpenCode V2，git clone 安装；带桌面侧栏面板与多模型族补强。
 - 另有 [ADeRoy/opencode-purge](https://github.com/ADeRoy/opencode-purge) 等早期移植。
 
-opencode-refusal-purge 的差别：只做 V2（实测 2.6.1 / 2.6.7）；`opencode plugin add opencode-refusal-purge` 可装；264 项测试 + strict typecheck + bench 预算 + 检测评测夹具；`.env`/`.git` 工具守卫（启发式 + `permission.protect` 硬保护）+ 加权 4 标签检测与可选 1-token 裁决 + 拒答续跑升级链（synthetic 或 `ctx.session.instructions` 隐藏投递）+ `http.request`/`http.response` 臂 + `experimental.model.resolve` fallback + per-model preset/`variant`；管理面 `doctor`/`probe`/`snapshot`/`status`/`eval-detector`；`import-dsh-preset` 可从本地 dsh-purge 包导入默认 prompt。完整对照表见 [docs/DSH-PARITY.md](docs/DSH-PARITY.md)。
+opencode-refusal-purge 的差别：只做 V2（实测 2.6.1 / 2.6.7）；`opencode plugin add opencode-refusal-purge` 可装；269 项测试 + strict typecheck + bench 预算 + 检测评测夹具；`.env`/`.git` 工具守卫（启发式 + `permission.protect` 硬保护）+ 加权 4 标签检测与可选 1-token 裁决 + 拒答续跑升级链（synthetic 或 `ctx.session.instructions` 隐藏投递）+ `http.request`/`http.response` 臂 + `experimental.model.resolve` fallback + per-model preset/`variant`；管理面 `doctor`/`probe`/`snapshot`/`status`/`eval-detector`；`import-dsh-preset` 可从本地 dsh-purge 包导入默认 prompt。完整对照表见 [docs/DSH-PARITY.md](docs/DSH-PARITY.md)。
 
 ## 致谢与来源
 

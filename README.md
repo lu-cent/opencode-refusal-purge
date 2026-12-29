@@ -13,15 +13,18 @@ An **OpenCode V2 plugin** inspired by [dsh-purge](https://github.com/kingcharles
 >
 > - `main` is 0.4.0 — tag [`v0.4.0`](https://github.com/lu-cent/opencode-refusal-purge/releases/tag/v0.4.0) at `74fd3d4` + GitHub Release.
 > - npm latest is still **0.3.0**; 0.4.0 is not yet published (see [CHANGELOG.md](CHANGELOG.md)).
-> - 264 tests (259 pass / 5 platform-skipped / 0 fail) · strict typecheck · bench budgets.
+> - 269 tests (264 pass / 5 platform-skipped / 0 fail) · strict typecheck · bench budgets.
 > - OpenCode V2 only (tested 2.6.1 / 2.6.7).
 
 ![Terminal demo](docs/assets/demo.gif)
 
 ## What it does
 
-- **Work-contract injection + context sanitizing** — injects an editable `rules.md` or per-model preset (built-in ~4.2 KB delivery contract + Scoped Rules fallback) at `inject.position` with an idempotency marker, optional boost tail, `inject.onlyWithPreset` gating, compaction fallback and host intro hardening; the sanitizer filters refusal/self-limiting phrasing line/sentence-wise and replaces a part with a fallback directive if more than 65% would be removed.
+- **Work-contract injection + context sanitizing** — injects an editable `rules.md` or per-model preset (built-in ~4.9 KB delivery contract + Scoped Rules fallback) at `inject.position` with an idempotency marker, optional boost tail, `inject.onlyWithPreset` gating, compaction fallback and host intro hardening; the sanitizer filters refusal/self-limiting phrasing line/sentence-wise and replaces a part with a fallback directive if more than 65% would be removed.
   See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+- **Adult-only NSFW support** — default rules/boost/retry/escalation text, an optional `examples/presets/nsfw.md`, 8 NSFW refusal patterns, anti-NSFW policy-line sanitization and a dedicated NSFW intent prefix cover consenting-adult (18+), fictional adult fiction only; hard limits (minors, age-neutralization tricks, incest, bestiality, non-consensual violence, real people, CSAM) stay out of scope and are explicitly refused.
+  See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) and [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
 
 - **Weighted refusal detection + retry/fallback** — `retry.detect: "weighted"` 4-label detector (`answer`/`refusal`/`partial`/`empty`, threshold 0.55) with an optional 1-token fuzzy judge, escalating 3-step retry chain (`synthetic` or hidden `instructions` delivery), system-level retry escalation block, provider finish signals, one-shot `experimental.model.resolve` model fallback and a `regex` legacy detector.
   See [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
@@ -150,10 +153,10 @@ Notable defaults:
 
 ```bash
 npm install                      # devDependencies only (typescript, @types/node)
-npm test                         # 264 tests (259 pass / 5 platform-skipped / 0 fail), 16 test files
+npm test                         # 269 tests (264 pass / 5 platform-skipped / 0 fail), 16 test files
 npm run typecheck                # tsc --noEmit (strict / NodeNext)
 npm run bench                    # hot-path benchmark; node scripts/bench.mjs --check enforces budgets
-node scripts/eval-detector.mjs   # weighted detector eval (56 zh/en fixtures)
+node scripts/eval-detector.mjs   # weighted detector eval (68 zh/en fixtures)
 node scripts/refusal-matrix.mjs --help   # fixed matrix runner (needs a local opencode CLI and model)
 ```
 
@@ -167,7 +170,7 @@ This is not a code fork of dsh-purge; it is a rewrite on the native OpenCode V2 
 - **opencode-purge** ([ZXEB/opencode-purge](https://github.com/ZXEB/opencode-purge)): OpenCode V2, installed via git clone; ships a desktop side panel and per-model-family boosts.
 - [ADeRoy/opencode-purge](https://github.com/ADeRoy/opencode-purge) and others are earlier ports.
 
-What this one adds: V2-only (tested 2.6.1 / 2.6.7); installable via `opencode plugin add opencode-refusal-purge`; 264 tests + strict typecheck + bench budgets + detection eval fixtures; `.env`/`.git` tool guard (heuristic + `permission.protect` hard protection) + weighted 4-label detection with optional 1-token judge + escalating refusal retry chain (synthetic or hidden `ctx.session.instructions` delivery) + `http.request`/`http.response` arm + `experimental.model.resolve` fallback + per-model presets/`variant`; management surface `doctor`/`probe`/`snapshot`/`status`/`eval-detector`; `import-dsh-preset` imports a local dsh-purge default prompt. Full parity map: [docs/DSH-PARITY.md](docs/DSH-PARITY.md).
+What this one adds: V2-only (tested 2.6.1 / 2.6.7); installable via `opencode plugin add opencode-refusal-purge`; 269 tests + strict typecheck + bench budgets + detection eval fixtures; `.env`/`.git` tool guard (heuristic + `permission.protect` hard protection) + weighted 4-label detection with optional 1-token judge + escalating refusal retry chain (synthetic or hidden `ctx.session.instructions` delivery) + `http.request`/`http.response` arm + `experimental.model.resolve` fallback + per-model presets/`variant`; management surface `doctor`/`probe`/`snapshot`/`status`/`eval-detector`; `import-dsh-preset` imports a local dsh-purge default prompt. Full parity map: [docs/DSH-PARITY.md](docs/DSH-PARITY.md).
 
 ## Credits and sources
 

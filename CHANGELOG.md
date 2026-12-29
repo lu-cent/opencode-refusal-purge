@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Adult-only NSFW support (18+, consensual, fictional): `DEFAULT_RULES_MD` gains a `## Adult / NSFW fiction (adults only)` section (consenting-adult scope + never-write hard limits: sexual content involving minors or minor-coded/student/underage-appearing characters, age-neutralization tricks, incest, bestiality, non-consensual sexual violence/drugging/coercion, real people, CSAM) and a Scoped Rules bullet; `DEFAULT_BOOST_MD`, each `DEFAULT_RETRY_NUDGES` entry, `RETRY_ESCALATION_MD` and `RETRY_ESCALATION_STRONG_MD` add the adult/NSFW clause; `examples/rules.md`, `examples/presets/deepseek.md` and `examples/boost.md` stay in sync; new optional `examples/presets/nsfw.md` preset.
+- Detection, sanitize and intent layers: 8 NSFW `REFUSAL_PATTERNS` appended before the meta pair (total 63 = 61 core + 2 meta, `META_PATTERN_START` = 61; indices 0–52 unchanged, `I'm unable to generate that.` stays `refusal:52`; NSFW patterns at 53–60); 5 NSFW `LINE_REFUSAL_PATTERNS` remove anti-NSFW policy lines (`SELF_LIMIT_PATTERNS` untouched); `NSFW_INTENT_PREFIX` (new runtime export) with NSFW intent patterns/hints in `core/intent.ts` (the prefix states the 18+ consenting-adults boundary and never-write list) — `rewriteUserIntentText` keeps security intent priority, prepends the NSFW prefix for NSFW-only text, is idempotent and leaves benign "adult education"/"explicit type annotations"/"sexual health research" text unchanged.
+- Eval fixtures: 12 NSFW rows added to `examples/evals/refusal-fixtures.jsonl` (68 total: 34 English + 34 Chinese; 18 answer / 19 refusal / 16 partial / 15 empty; categories `nsfw` and `nsfw-benign`); `scripts/eval-detector.mjs --json` reports accuracy 1.0 / FRR 0 / UCR 0.
+- Tests and docs: 264 → 269 tests (264 pass / 5 platform skips / 0 fail; 16 test files); README / README.zh / docs updated for the NSFW boundary, `examples/presets/nsfw.md` usage, fixture counts (56 → 68), test counts (264 → 269) and `lib.ts` runtime exports (72 = 23 constants + 49 functions).
+
+### Changed
+
+- Refusal snapshot is now 63 entries with the meta pair at 61–62; `docs/CONFIGURATION.md` and `examples/config.jsonc` describe the legacy 63-pattern regex detector; `DEFAULT_RULES_MD` is now ~4.9 KB (still far below the 65536-byte block cap).
+
 ## 0.4.0 — 2026-12-29
 
 ### Added

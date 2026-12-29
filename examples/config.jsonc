@@ -65,7 +65,7 @@
     "fallbackAfter": 1,
     // 续跑投递：synthetic（ctx.session.synthetic）/ instructions（ctx.session.instructions.entry.put/remove，key refusal-purge.retry）/ both
     "delivery": "synthetic",
-    // 检测器：weighted（core/detect.ts 4 标签加权打分）/ regex（旧 55 条正则）
+    // 检测器：weighted（core/detect.ts 4 标签加权打分）/ regex（旧 63 条正则）
     "detect": "weighted",
     // 本轮有 assistant 证据时，空输出判 silent:empty 触发续跑
     "silentRefusal": true,
