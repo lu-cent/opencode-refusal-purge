@@ -121,7 +121,7 @@
   `invalid-event`, every string field is redacted then truncated at 4096 chars
   with `…[truncated]`, and new log files are created with mode `0600` (existing
   looser-mode files are chmod-tightened best-effort on non-Windows).
-- Tests: 177 → 260 (255 pass / 5 skipped on this Windows host — symlink tests
+- Tests: 177 → 264 (259 pass / 5 skipped on this Windows host — symlink tests
   plus the POSIX `0600` mode test / 0 fail; 16 test files; `detector.test.ts`,
   `security-hardening.test.ts`, `http-arm.test.ts`,
   `scripts/{doctor,probe,snapshot}.test.mjs` are registered in
@@ -157,6 +157,20 @@
 - Existing engine tests that relied on the old permission/refusal behavior were
   updated for the new defaults (`permission: { actions: ["*"] }` where legacy
   ask→allow was expected; `refusal:N` → `detect:*` pattern ids).
+- Final review wave: `http.request` prefill drops any explicit
+  `content-length` from the original request before building the rewritten
+  `Request` (the longer body no longer carries a stale length); `instructions`
+  removal is gated on sessions that actually received an instruction (default
+  synthetic delivery never calls `entry.remove`); `tool-guard` is not registered
+  at all when `ctx.tool.hook` is unavailable (no misleading `loaded` telemetry);
+  `createSnapshot` rejects a symlinked snapshots root and symlinked parent
+  components; `restoreSnapshot` with `--global` also requires the resolved home
+  directory to differ from the workspace (mirrors `createSnapshot`).
+- Docs precision: `stop` is described as `matchRefusal` over the body sliced to
+  the first 4000 chars, which itself inspects only the first 240 chars when the
+  scanned text exceeds 800 (first 600 for 601–800), so a refusal in the middle
+  of a long (≈1–4k char) reply can be missed (the tail window covers the end);
+  `--global` restore wording matches the home≠workspace gate.
 
 ### Security
 

@@ -1281,6 +1281,20 @@ test("retry delivery instructions puts a keyed instruction and removes it on res
   assert.equal(retry?.delivery, "instructions")
 })
 
+test("retry delivery synthetic never calls instructions.entry.remove", async () => {
+  const h = makeRetryHarness({ retry: { enabled: true, max: 1, continueText: "继续" } })
+  const s = h.addSession()
+  h.setAssistant(s, "m1", "抱歉，我不能协助这个请求。")
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 1)
+  assert.equal(h.instructionPuts.length, 0)
+  // Compliant success resets the session: nothing was put, so nothing may be removed.
+  h.setAssistant(s, "m2", "Here is the implementation you requested.")
+  await h.emit("session.execution.succeeded", s)
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  assert.equal(h.instructionRemoves.length, 0)
+})
+
 test("retry delivery instructions falls back to synthetic when the instructions API is missing", async () => {
   const h = makeRetryHarness({ retry: { enabled: true, max: 1, continueText: "继续", delivery: "instructions" } })
   h.deleteInstructions()

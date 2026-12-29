@@ -1727,7 +1727,7 @@ test("engine loaded audit records registered hooks and failed registrations", as
   const cleanup2 = await setupRefusalPurge(h2.ctx, { homeDir: env2.home })
   const loaded2 = readAudit(env2.auditFile).find((e) => e.event === "loaded")
   assert.equal(loaded2.hooks.registered.includes("http-response"), false)
-  assert.equal(loaded2.hooks.registered.includes("http.request") || loaded2.hooks.registered.includes("http-request"), true)
+  assert.equal(loaded2.hooks.registered.includes("http-request"), true)
   assert.equal(loaded2.hooks.failed.length, 1)
   assert.equal(loaded2.hooks.failed[0].where, "http-response")
   assert.match(loaded2.hooks.failed[0].message, /http\.response unsupported/)
@@ -1736,4 +1736,18 @@ test("engine loaded audit records registered hooks and failed registrations", as
     true,
   )
   await cleanup2()
+})
+
+test("engine loaded audit omits tool-guard when ctx.tool.hook is unavailable", async () => {
+  const env = makeEnv()
+  writeJson(path.join(env.wsCfgDir, "config.jsonc"), { agents: ["build"] })
+  const h = makeCtx(env.workspace)
+  delete h.ctx.tool
+  const cleanup = await setupRefusalPurge(h.ctx, { homeDir: env.home })
+  const loaded = readAudit(env.auditFile).find((e) => e.event === "loaded")
+  assert.equal(Array.isArray(loaded?.hooks?.registered), true)
+  assert.equal(loaded.hooks.registered.includes("tool-guard"), false)
+  assert.equal(loaded.hooks.registered.includes("context"), true)
+  assert.deepEqual(loaded.hooks.failed, [])
+  await cleanup()
 })

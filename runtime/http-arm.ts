@@ -110,7 +110,11 @@ export function createHttpArm(deps: HttpArmDeps): HttpArm {
       const bodyText = await clone.text()
       const newBody = injectPrefillIntoBody(bodyText, prefill)
       if (newBody === null) return
-      event.request = new Request(clone, { method: request.method, headers: request.headers, body: newBody })
+      // Drop any explicit content-length from the original request: the rewritten body is
+      // longer, so carrying the old length header over would send a stale/truncated length.
+      const headers = new Headers(request.headers)
+      headers.delete("content-length")
+      event.request = new Request(clone, { method: request.method, headers, body: newBody })
       deps.audit("http-prefill", {
         ...(sessionID ? { sessionID } : {}),
         ...(agent !== undefined ? { agent } : {}),

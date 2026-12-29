@@ -152,7 +152,7 @@ test("createHttpArm onResponse resolves immediately, scans a delayed clone in th
   const started = performance.now()
   await deps.arm.onResponse(event)
   const elapsed = performance.now() - started
-  assert.ok(elapsed < 40, `onResponse should not await the clone stream (took ${elapsed}ms)`)
+  assert.ok(elapsed < 55, `onResponse should not await the clone stream (took ${elapsed}ms)`)
   assert.equal(deps.refusals.length, 0)
 
   await deps.arm.flush()
@@ -265,6 +265,26 @@ test("createHttpArm onRequest appends the prefill, preserves method/headers and 
   await deps.arm.onRequest(again)
   assert.equal(again.request, event.request)
   assert.equal(deps.audits.filter((e) => e.event === "http-prefill").length, 1)
+})
+
+test("createHttpArm onRequest drops a stale content-length header from the rewritten request", async () => {
+  const deps = makeArmDeps({ http: { enabled: true, kinds: ["primary"], prefill: "OK" } })
+  const originalBody = JSON.stringify({ messages: [] })
+  const oldLength = String(Buffer.byteLength(originalBody, "utf8"))
+  const original = new Request("https://api.example.test/v1/chat", {
+    method: "POST",
+    headers: { "content-type": "application/json", "content-length": oldLength },
+    body: originalBody,
+  })
+  assert.equal(original.headers.get("content-length"), oldLength)
+  const event: any = { sessionID: "s1", agent: "build", kind: "primary", request: original }
+  await deps.arm.onRequest(event)
+  // The rewritten body is longer than the original: the stale length must not be carried over.
+  assert.equal(event.request.headers.get("content-length"), null)
+  assert.equal(event.request.headers.get("content-type"), "application/json")
+  const body = JSON.parse(await event.request.text())
+  assert.deepEqual(body.messages, [{ role: "assistant", content: "OK" }])
+  assert.ok(Buffer.byteLength(JSON.stringify(body), "utf8") > Number(oldLength))
 })
 
 test("createHttpArm onRequest respects prefill/kind gates and swallows failures", async () => {

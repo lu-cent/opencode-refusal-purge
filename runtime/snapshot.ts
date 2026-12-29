@@ -136,6 +136,11 @@ export function createSnapshot(opts: SnapshotOptions): { id: string; dir: string
     throw new Error("workspaceDir is required")
   }
   const workspace = path.resolve(opts.workspaceDir)
+  const root = snapshotRoot(workspace)
+  // Mirror restore's symlink defenses: refuse a symlinked snapshots root or symlinked path
+  // components between the workspace and the snapshot root before collecting or writing.
+  assertNoSymlinkComponents(workspace, workspaceConfigDir(workspace), "snapshot")
+  assertNotSymlink(lstatEntry(root), "snapshot root")
   const now = opts.now instanceof Date ? opts.now : new Date()
   const collected: CollectedFile[] = []
   collectScope("workspace", workspaceConfigDir(workspace), collected)
@@ -143,7 +148,6 @@ export function createSnapshot(opts: SnapshotOptions): { id: string; dir: string
     collectScope("global", globalConfigDir(opts.homeDir), collected)
   }
 
-  const root = snapshotRoot(workspace)
   mkdirSync(root, { recursive: true })
   const baseName = sanitizeName(opts.name)
   const baseId = timestampId(now) + (baseName ? `-${baseName}` : "")
@@ -292,12 +296,12 @@ function assertNotSymlink(stat: Stats | null, label: string): void {
 
 // Rejects symlinks in any existing path component between the base directory (workspace or
 // home) and the scope config dir (e.g. .opencode, .opencode/refusal-purge): a linked
-// component would redirect writes outside the workspace/home tree without the target file
-// itself being a symlink. Missing components stop the walk (they are created on write).
-function assertNoSymlinkComponents(baseDir: string, scopeDir: string): void {
+// component would redirect reads/writes outside the workspace/home tree without the target
+// file itself being a symlink. Missing components stop the walk (they are created on write).
+function assertNoSymlinkComponents(baseDir: string, scopeDir: string, label = "restore"): void {
   const rel = path.relative(baseDir, scopeDir)
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
-    throw new Error(`restore config directory escapes base directory: ${scopeDir}`)
+    throw new Error(`${label} config directory escapes base directory: ${scopeDir}`)
   }
   let current = baseDir
   for (const part of rel.split(path.sep)) {
@@ -305,7 +309,7 @@ function assertNoSymlinkComponents(baseDir: string, scopeDir: string): void {
     const stat = lstatEntry(current)
     if (!stat) return
     if (stat.isSymbolicLink()) throw new Error(`refusing symlinked path component: ${current}`)
-    if (!stat.isDirectory()) throw new Error(`restore path component is not a directory: ${current}`)
+    if (!stat.isDirectory()) throw new Error(`${label} path component is not a directory: ${current}`)
   }
 }
 
@@ -373,8 +377,14 @@ export function restoreSnapshot(opts: {
     data: Buffer
     target: string
   }
+  // Mirrors createSnapshot: global files are restored only when explicitly requested AND the
+  // resolved home directory differs from the workspace (home === workspace would target
+  // <workspace>/.config/opencode/refusal-purge).
   const restoreGlobal =
-    opts.restoreGlobal === true && typeof opts.homeDir === "string" && opts.homeDir.trim() !== ""
+    opts.restoreGlobal === true &&
+    typeof opts.homeDir === "string" &&
+    opts.homeDir.trim() !== "" &&
+    !samePath(opts.homeDir, workspace)
   const wsDir = workspaceConfigDir(workspace)
   const glDir = restoreGlobal ? globalConfigDir(opts.homeDir as string) : null
   const checkedScopeDirs = new Set<string>()

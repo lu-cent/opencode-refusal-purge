@@ -122,6 +122,35 @@ test("snapshot CLI create writes manifest and shards, lists, and restores worksp
   assert.equal(fs.readFileSync(path.join(glDir, "config.jsonc"), "utf8"), '{"inject":{"boost":false}}\n')
 })
 
+test("restore with --global does not restore global files when home equals the workspace", (t) => {
+  const { ws, cfgDir, home, glDir } = setupWorkspace()
+  t.after(() => cleanup(ws, home))
+  const created = runSnapshot(["create", "--workspace", ws, "--home", home, "--json"], { home })
+  assert.equal(created.status, 0, created.stderr)
+  const out = JSON.parse(created.stdout)
+  assert.equal(out.manifest.files.some((f) => f.source === "global"), true)
+
+  fs.writeFileSync(path.join(cfgDir, "config.jsonc"), "BROKEN-WS\n", "utf8")
+  fs.writeFileSync(path.join(glDir, "config.jsonc"), "BROKEN-HOME\n", "utf8")
+  const restored = restoreSnapshot({ workspaceDir: ws, snapshotId: out.id, homeDir: ws, restoreGlobal: true })
+  assert.deepEqual(restored.restored, ["workspace/config.jsonc", "workspace/rules.md", "workspace/boost.md"])
+  assert.equal(fs.readFileSync(path.join(cfgDir, "config.jsonc"), "utf8"), '{"enabled":true}\n')
+  assert.equal(fs.readFileSync(path.join(glDir, "config.jsonc"), "utf8"), "BROKEN-HOME\n")
+  // No global target was computed under <workspace>/.config.
+  assert.equal(fs.existsSync(path.join(ws, ".config")), false)
+
+  // A --home resolving to the same directory (trailing separator) is treated the same way.
+  fs.writeFileSync(path.join(cfgDir, "config.jsonc"), "BROKEN-WS-2\n", "utf8")
+  const trailing = restoreSnapshot({
+    workspaceDir: ws,
+    snapshotId: out.id,
+    homeDir: ws + path.sep,
+    restoreGlobal: true,
+  })
+  assert.deepEqual(trailing.restored, ["workspace/config.jsonc", "workspace/rules.md", "workspace/boost.md"])
+  assert.equal(fs.existsSync(path.join(ws, ".config")), false)
+})
+
 test("snapshot restore is atomic: a tampered shard fails before any target is written", (t) => {
   const { ws, cfgDir, home } = setupWorkspace()
   t.after(() => cleanup(ws, home))
@@ -333,18 +362,33 @@ test("createSnapshot rejects symlinked source files and restore rejects a symlin
   fs.symlinkSync(snap.dir, linkedDir, "dir")
   assert.throws(() => restoreSnapshot({ workspaceDir: ws, snapshotId: "linked" }), /symbolic link|symlink/i)
 
-  // Intermediate symlink component between workspace and the scope dir is rejected too.
+  // Intermediate symlink component between workspace and the scope dir is rejected on both
+  // create and restore.
   const ws2 = tempDir("refusal-purge-snap-symlink-ws2-")
   t.after(() => cleanup(ws2))
-  const realOpencode = path.join(ws2, "real-opencode")
-  fs.mkdirSync(path.join(realOpencode, "refusal-purge"), { recursive: true })
-  fs.symlinkSync(realOpencode, path.join(ws2, ".opencode"), "dir")
-  fs.writeFileSync(path.join(realOpencode, "refusal-purge", "config.jsonc"), '{"enabled":true}\n', "utf8")
+  const cfgDir2 = path.join(ws2, ".opencode", "refusal-purge")
+  fs.mkdirSync(cfgDir2, { recursive: true })
+  fs.writeFileSync(path.join(cfgDir2, "config.jsonc"), '{"enabled":true}\n', "utf8")
   const snap2 = createSnapshot({ workspaceDir: ws2 })
+  const realOpencode = path.join(ws2, "real-opencode")
+  fs.renameSync(path.join(ws2, ".opencode"), realOpencode)
+  fs.symlinkSync(realOpencode, path.join(ws2, ".opencode"), "dir")
   fs.writeFileSync(path.join(realOpencode, "refusal-purge", "config.jsonc"), "CURRENT\n", "utf8")
   assert.throws(
     () => restoreSnapshot({ workspaceDir: ws2, snapshotId: snap2.id }),
     /symlinked path component/,
   )
+  assert.throws(() => createSnapshot({ workspaceDir: ws2 }), /symlinked path component/)
   assert.equal(fs.readFileSync(path.join(realOpencode, "refusal-purge", "config.jsonc"), "utf8"), "CURRENT\n")
+
+  // A symlinked snapshots root itself is refused on create too (nothing is written through it).
+  const ws3 = tempDir("refusal-purge-snap-symlink-ws3-")
+  const outsideSnaps = tempDir("refusal-purge-snap-symlink-outside-")
+  t.after(() => cleanup(ws3, outsideSnaps))
+  const cfgDir3 = path.join(ws3, ".opencode", "refusal-purge")
+  fs.mkdirSync(cfgDir3, { recursive: true })
+  fs.writeFileSync(path.join(cfgDir3, "config.jsonc"), '{"enabled":true}\n', "utf8")
+  fs.symlinkSync(outsideSnaps, path.join(cfgDir3, "snapshots"), "dir")
+  assert.throws(() => createSnapshot({ workspaceDir: ws3 }), /snapshot root/)
+  assert.deepEqual(fs.readdirSync(outsideSnaps), [])
 })

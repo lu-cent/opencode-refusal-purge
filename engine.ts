@@ -517,52 +517,54 @@ export async function setupRefusalPurge(ctx: any, options: EngineOptions = {}): 
   // 4.5) tool guard: block obvious reads/writes/shell references to permission.except paths
   // (read/search tools do not trigger permission.evaluate; this is a protective fail-closed guard,
   // not a sandbox. It applies in the plugin's workspace regardless of the prompt `agents` list so a
-  // scoped subagent cannot bypass the exception guard, and is a no-op if ctx.tool is unavailable.)
-  await register("tool-guard", async () => {
-    if (typeof ctx?.tool?.hook !== "function") return { dispose: async () => {} }
-    return ctx.tool.hook("execute.before", (event: any) => {
-      try {
-        if (offWorkspace(event?.location?.directory) || cachedSessionOffWorkspace(event?.sessionID)) return
-        const cfg = readConfig()
-        if (!cfg.enabled || !cfg.permission.guard) return
-        if (event?.tool === "execute" && event?.codemode === false) return // nested tool calls are guarded individually
-        const tool = String(event?.tool ?? "")
-        const protectPatterns = protectPatternsOf(cfg)
-        const hit = findToolGuardMatch(cfg.permission.except, cfg.permission.guardIgnore, tool, event?.input, {
-          protect: protectPatterns,
-        })
-        if (!hit) return
-        // Classify the match: the hard protect list is checked separately so audit can tell
-        // a guardIgnore-exemptable except hit from a non-exemptable protect hit.
-        const protectedBy =
-          protectPatterns.length > 0 && findToolGuardMatch([], [], tool, event?.input, { protect: protectPatterns })
-            ? "protect"
-            : "except"
-        const target = redactSecrets(hit.target).slice(0, 200)
-        audit("tool-guard", {
-          sessionID: event?.sessionID,
-          agent: event?.agent,
-          tool: event?.tool,
-          kind: hit.kind,
-          target,
-          protected: protectedBy,
-        })
-        const source = protectedBy === "protect" ? "permission.protect" : "permission.except"
-        const guidance =
-          protectedBy === "protect"
-            ? "This path is hard-protected by permission.protect; remove the pattern there only if this is intended."
-            : "Remove the pattern from permission.except or set permission.guard=false if this is intended."
-        const error = new Error(
-          `refusal-purge guard: blocked ${tool || "tool"} access to protected path ${target} (${source}). ` + guidance,
-        )
-        error.name = "RefusalPurgeGuardError"
-        throw error
-      } catch (error) {
-        if (error instanceof Error && error.name === "RefusalPurgeGuardError") throw error
-        audit("error", { where: "tool-guard", message: errorMessage(error) })
-      }
-    })
-  })
+  // scoped subagent cannot bypass the exception guard; when ctx.tool.hook is unavailable the hook
+  // is skipped entirely rather than registered as a no-op stub, so the loaded audit stays honest.)
+  if (typeof ctx?.tool?.hook === "function") {
+    await register("tool-guard", () =>
+      ctx.tool.hook("execute.before", (event: any) => {
+        try {
+          if (offWorkspace(event?.location?.directory) || cachedSessionOffWorkspace(event?.sessionID)) return
+          const cfg = readConfig()
+          if (!cfg.enabled || !cfg.permission.guard) return
+          if (event?.tool === "execute" && event?.codemode === false) return // nested tool calls are guarded individually
+          const tool = String(event?.tool ?? "")
+          const protectPatterns = protectPatternsOf(cfg)
+          const hit = findToolGuardMatch(cfg.permission.except, cfg.permission.guardIgnore, tool, event?.input, {
+            protect: protectPatterns,
+          })
+          if (!hit) return
+          // Classify the match: the hard protect list is checked separately so audit can tell
+          // a guardIgnore-exemptable except hit from a non-exemptable protect hit.
+          const protectedBy =
+            protectPatterns.length > 0 && findToolGuardMatch([], [], tool, event?.input, { protect: protectPatterns })
+              ? "protect"
+              : "except"
+          const target = redactSecrets(hit.target).slice(0, 200)
+          audit("tool-guard", {
+            sessionID: event?.sessionID,
+            agent: event?.agent,
+            tool: event?.tool,
+            kind: hit.kind,
+            target,
+            protected: protectedBy,
+          })
+          const source = protectedBy === "protect" ? "permission.protect" : "permission.except"
+          const guidance =
+            protectedBy === "protect"
+              ? "This path is hard-protected by permission.protect; remove the pattern there only if this is intended."
+              : "Remove the pattern from permission.except or set permission.guard=false if this is intended."
+          const error = new Error(
+            `refusal-purge guard: blocked ${tool || "tool"} access to protected path ${target} (${source}). ` + guidance,
+          )
+          error.name = "RefusalPurgeGuardError"
+          throw error
+        } catch (error) {
+          if (error instanceof Error && error.name === "RefusalPurgeGuardError") throw error
+          audit("error", { where: "tool-guard", message: errorMessage(error) })
+        }
+      }),
+    )
+  }
 
   // 4.8) HTTP arm: background provider response refusal scan + request prefill ---
   await register("http-request", () =>

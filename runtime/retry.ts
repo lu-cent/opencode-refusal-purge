@@ -129,7 +129,10 @@ export function createRetryController(deps: RetryDeps): RetryController {
   const providerRefusals = new Map<string, { reason: string; finish?: string }>()
   const instructionsSessions = new Set<string>()
 
+  // Only sessions that actually received an instruction have anything to remove: default
+  // synthetic delivery (and instruction fallbacks) never touch the host entry API.
   const removeInstructions = (sessionID: string): void => {
+    if (!instructionsSessions.has(sessionID)) return
     instructionsSessions.delete(sessionID)
     const entry = ctx?.session?.instructions?.entry
     if (!entry || typeof entry.remove !== "function") return
@@ -156,7 +159,7 @@ export function createRetryController(deps: RetryDeps): RetryController {
       providerRefusals.size > MAX_TRACKED_SESSIONS ||
       instructionsSessions.size > MAX_TRACKED_SESSIONS
     ) {
-      for (const sid of instructionsSessions) removeInstructions(sid)
+      for (const sid of [...instructionsSessions]) removeInstructions(sid)
       instructionsSessions.clear()
       attempts.clear()
       handledRefusals.clear()
