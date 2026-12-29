@@ -16,9 +16,11 @@ const PLACEHOLDER_HINT_RE =
   /(?:^|[^a-z0-9])(?:example|placeholder|changeit|changeme|redacted|dummy)(?=$|[^a-z0-9])|(?:^|[^a-z0-9])your_/i
 const ENTROPY_TOKEN_RE = /[A-Za-z0-9+/=_-]{36,}/g
 const URL_SPAN_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>()]+/gi
+const PLACEHOLDER_SPAN_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^{}]+\}\}|<[^<>]+>/g
 const ENTROPY_THRESHOLD = 4.0
 
-type RedactionReplacement = string | ((substring: string, ...args: any[]) => string)
+type RedactionReplacement = (substring: string, ...args: any[]) => string
+const maskAll: RedactionReplacement = () => "***"
 
 function isPlaceholderValue(value: string): boolean {
   const trimmed = value.trim()
@@ -30,7 +32,7 @@ const REDACTIONS: ReadonlyArray<readonly [RegExp, RedactionReplacement]> = [
   // Digest Authorization params are comma-separated key="value" pairs, not a single token.
   [
     /\b(Authorization["']?\s*[:=]\s*Digest\s+)(?:[A-Za-z0-9_-]+=(?:"[^"\r\n]*"|[^,\s'"]+)(?:,\s*)?)+/gi,
-    "$1***",
+    (_match: string, prefix: string) => `${prefix}***`,
   ],
   // Quoted Authorization values (headers / JSON-ish fields): mask the whole value.
   [
@@ -106,18 +108,18 @@ const REDACTIONS: ReadonlyArray<readonly [RegExp, RedactionReplacement]> = [
     (match: string, prefix: string, value: string) => (isPlaceholderValue(value) ? match : `${prefix}***`),
   ],
   // AWS access key IDs (AKIA/ASIA...) and well-known token prefixes (never allowlisted)
-  [/\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\b/g, "***"],
+  [/\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\b/g, maskAll],
   [
     /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[bapre]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|ya29\.[A-Za-z0-9_-]{20,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}|dop_v1_[A-Fa-f0-9]{64}|amzn\.[A-Za-z0-9._-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g,
-    "***",
+    maskAll,
   ],
   // PEM private key blocks (RSA/EC/OPENSSH/ENCRYPTED/PGP)
   [
     /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----/g,
-    "***",
+    maskAll,
   ],
   // Long hex strings (tokens, keys, hashes)
-  [/\b[A-Fa-f0-9]{32,}\b/g, "***"],
+  [/\b[A-Fa-f0-9]{32,}\b/g, maskAll],
 ]
 
 type TextSpan = { start: number; end: number }
@@ -153,6 +155,18 @@ function urlSpans(text: string): TextSpan[] {
   return spans
 }
 
+function placeholderSpans(text: string): TextSpan[] {
+  if (text.indexOf("${") === -1 && text.indexOf("{{") === -1 && text.indexOf("<") === -1) return []
+  const spans: TextSpan[] = []
+  PLACEHOLDER_SPAN_RE.lastIndex = 0
+  let match = PLACEHOLDER_SPAN_RE.exec(text)
+  while (match !== null) {
+    spans.push({ start: match.index, end: match.index + match[0].length })
+    match = PLACEHOLDER_SPAN_RE.exec(text)
+  }
+  return spans
+}
+
 function overlapsSpans(spans: readonly TextSpan[], start: number, end: number): boolean {
   for (let i = 0; i < spans.length; i++) {
     if (start < spans[i].end && end > spans[i].start) return true
@@ -162,13 +176,14 @@ function overlapsSpans(spans: readonly TextSpan[], start: number, end: number): 
 
 /**
  * Gitleaks-style entropy pass for unstructured high-entropy tokens (e.g. a raw
- * API key in prose). Skips URLs and path-like fragments (tokens with `/`), and
- * requires both letters and digits plus a non-placeholder shape so ordinary
- * English/Chinese sentences are untouched.
+ * API key in prose). Skips URLs, placeholder bodies (${VAR}, {{...}}, <...>)
+ * and path-like fragments (tokens with `/`), and requires both letters and
+ * digits plus a non-placeholder shape so ordinary English/Chinese sentences are
+ * untouched.
  */
 function maskHighEntropyTokens(text: string): string {
   if (text.length < 36) return text
-  const spans = urlSpans(text)
+  const spans = urlSpans(text).concat(placeholderSpans(text))
   ENTROPY_TOKEN_RE.lastIndex = 0
   let out = ""
   let last = 0
@@ -177,6 +192,8 @@ function maskHighEntropyTokens(text: string): string {
     const token = match[0]
     const start = match.index
     const end = start + token.length
+    // Tokens with "/" are path fragments; this intentionally leaves base64
+    // blobs containing "/" unmasked by the entropy layer alone.
     const skip = token.indexOf("/") !== -1 || overlapsSpans(spans, start, end)
     if (
       !skip &&
@@ -197,8 +214,6 @@ function maskHighEntropyTokens(text: string): string {
 /** Mask auth headers, bearer/basic tokens, URL credentials, key=value and CLI-flag secrets, token prefixes, PEM keys and long hex before writing audit logs. */
 export function redactSecrets(text: string): string {
   let out = String(text ?? "")
-  for (const [re, replacement] of REDACTIONS) {
-    out = typeof replacement === "string" ? out.replace(re, replacement) : out.replace(re, replacement)
-  }
+  for (const [re, replacement] of REDACTIONS) out = out.replace(re, replacement)
   return maskHighEntropyTokens(out)
 }
