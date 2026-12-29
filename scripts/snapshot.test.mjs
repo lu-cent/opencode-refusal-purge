@@ -258,6 +258,59 @@ test("createSnapshot sanitizes names, resolves same-second collisions and lists 
   assert.deepEqual(listSnapshots(path.join(ws, "no-such-workspace")), [])
 })
 
+test("snapshot names with a 32nd-char dot keep a Windows-safe id and stay restorable", (t) => {
+  const ws = tempDir("refusal-purge-snap-dotname-")
+  const home = tempDir("refusal-purge-snap-dotname-home-")
+  t.after(() => cleanup(ws, home))
+  const cfgDir = path.join(ws, ".opencode", "refusal-purge")
+  fs.mkdirSync(cfgDir, { recursive: true })
+  fs.writeFileSync(path.join(cfgDir, "config.jsonc"), '{"enabled":true}\n', "utf8")
+
+  // 32nd char of the sanitized name is "."; the slice must not leave a trailing dot in the id.
+  const rawName = "a".repeat(31) + ".tail"
+  const fixed = new Date("2026-12-29T02:03:04.000Z")
+  const created = createSnapshot({ workspaceDir: ws, homeDir: home, name: rawName, now: fixed })
+  const expectedSuffix = "a".repeat(31)
+  assert.equal(created.id, `20261229T020304Z-${expectedSuffix}`)
+  assert.equal(created.id.endsWith("."), false)
+  assert.equal(created.manifest.name, expectedSuffix)
+  assert.equal(fs.existsSync(created.dir), true)
+  assert.equal(listSnapshots(ws).some((s) => s.id === created.id), true)
+
+  fs.writeFileSync(path.join(cfgDir, "config.jsonc"), "BROKEN\n", "utf8")
+  const restored = restoreSnapshot({ workspaceDir: ws, snapshotId: created.id, homeDir: home })
+  assert.deepEqual(restored.restored, ["workspace/config.jsonc"])
+  assert.equal(fs.readFileSync(path.join(cfgDir, "config.jsonc"), "utf8"), '{"enabled":true}\n')
+})
+
+test("snapshot restore rejects a tampered manifest with a traversal path", (t) => {
+  const { ws, cfgDir, home } = setupWorkspace()
+  t.after(() => cleanup(ws, home))
+  const created = runSnapshot(["create", "--workspace", ws, "--home", home, "--json"], { home })
+  assert.equal(created.status, 0, created.stderr)
+  const out = JSON.parse(created.stdout)
+  const manifestPath = path.join(out.dir, "manifest.json")
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"))
+  const victim = manifest.files.find((entry) => entry.rel === "workspace/config.jsonc")
+  assert.ok(victim)
+  victim.relPath = "../evil"
+  victim.rel = "workspace/../evil"
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest), "utf8")
+
+  fs.writeFileSync(path.join(cfgDir, "config.jsonc"), "CURRENT-CONFIG\n", "utf8")
+  fs.writeFileSync(path.join(cfgDir, "rules.md"), "CURRENT-RULES\n", "utf8")
+  const res = runSnapshot(["restore", "--workspace", ws, "--home", home, "--id", out.id], { home })
+  assert.notEqual(res.status, 0)
+  assert.equal(res.stdout, "")
+  assert.equal(res.stderr.trim().split(/\r?\n/).length, 1)
+  assert.match(res.stderr, /^snapshot:/)
+  assert.match(res.stderr, /manifest/)
+  assert.equal(fs.readFileSync(path.join(cfgDir, "config.jsonc"), "utf8"), "CURRENT-CONFIG\n")
+  assert.equal(fs.readFileSync(path.join(cfgDir, "rules.md"), "utf8"), "CURRENT-RULES\n")
+  assert.equal(fs.existsSync(path.join(ws, ".opencode", "refusal-purge", "evil")), false)
+  assert.equal(fs.existsSync(path.join(ws, ".opencode", "evil")), false)
+})
+
 test("createSnapshot rejects symlinked source files and restore rejects a symlinked snapshot dir", (t) => {
   const ws = tempDir("refusal-purge-snap-symlink-")
   const home = tempDir("refusal-purge-snap-symlink-home-")
@@ -279,4 +332,19 @@ test("createSnapshot rejects symlinked source files and restore rejects a symlin
   const linkedDir = path.join(snapshotRoot(ws), "linked")
   fs.symlinkSync(snap.dir, linkedDir, "dir")
   assert.throws(() => restoreSnapshot({ workspaceDir: ws, snapshotId: "linked" }), /symbolic link|symlink/i)
+
+  // Intermediate symlink component between workspace and the scope dir is rejected too.
+  const ws2 = tempDir("refusal-purge-snap-symlink-ws2-")
+  t.after(() => cleanup(ws2))
+  const realOpencode = path.join(ws2, "real-opencode")
+  fs.mkdirSync(path.join(realOpencode, "refusal-purge"), { recursive: true })
+  fs.symlinkSync(realOpencode, path.join(ws2, ".opencode"), "dir")
+  fs.writeFileSync(path.join(realOpencode, "refusal-purge", "config.jsonc"), '{"enabled":true}\n', "utf8")
+  const snap2 = createSnapshot({ workspaceDir: ws2 })
+  fs.writeFileSync(path.join(realOpencode, "refusal-purge", "config.jsonc"), "CURRENT\n", "utf8")
+  assert.throws(
+    () => restoreSnapshot({ workspaceDir: ws2, snapshotId: snap2.id }),
+    /symlinked path component/,
+  )
+  assert.equal(fs.readFileSync(path.join(realOpencode, "refusal-purge", "config.jsonc"), "utf8"), "CURRENT\n")
 })

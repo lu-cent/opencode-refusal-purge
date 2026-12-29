@@ -250,11 +250,13 @@ else if (onlyWithPreset) addCheck("preset", "fail", "injection disabled: onlyWit
 else addCheck("preset", "warn", "no preset matched")
 
 // 5. rules / boost resolution (same source order as scripts/status.mjs)
-function resolveRulesAsset(preset, errors) {
+function resolveRulesAsset(preset, errors, warnings) {
   if (preset?.rulesFile) {
     const res = tryOverride(preset.rulesFile)
     if (res.status === "ok") return fileAsset("preset", res.file, res.text, DEFAULT_RULES_MD)
     if (res.status === "error") errors.push(`preset rulesFile ${preset.rulesFile}: ${res.errors.join("; ")}`)
+    else if (res.status === "unsafe") warnings.push(`preset rulesFile rejected (unsafe path): ${preset.rulesFile}`)
+    else warnings.push(`preset rulesFile not found: ${preset.rulesFile}`)
   }
   const ws = readText(path.join(wsCfgDir, "rules.md"))
   const gl = readText(path.join(glCfgDir, "rules.md"))
@@ -270,11 +272,13 @@ function resolveRulesAsset(preset, errors) {
   return builtinAsset(DEFAULT_RULES_MD)
 }
 
-function resolveBoostAsset(preset, errors) {
+function resolveBoostAsset(preset, errors, warnings) {
   if (preset?.boostFile) {
     const res = tryOverride(preset.boostFile)
     if (res.status === "ok") return fileAsset("preset", res.file, res.text, DEFAULT_BOOST_MD)
     if (res.status === "error") errors.push(`preset boostFile ${preset.boostFile}: ${res.errors.join("; ")}`)
+    else if (res.status === "unsafe") warnings.push(`preset boostFile rejected (unsafe path): ${preset.boostFile}`)
+    else warnings.push(`preset boostFile not found: ${preset.boostFile}`)
   }
   const res = tryOverride("boost.md")
   if (res.status === "ok") return fileAsset(res.source, res.file, res.text, DEFAULT_BOOST_MD)
@@ -286,14 +290,28 @@ function resolveBoostAsset(preset, errors) {
 }
 
 const rulesErrors = []
-const rules = resolveRulesAsset(selectedPreset, rulesErrors)
+const rulesWarnings = []
+const rules = resolveRulesAsset(selectedPreset, rulesErrors, rulesWarnings)
 if (rulesErrors.length) addCheck("rules", "fail", rulesErrors.join("; "))
-else addCheck("rules", "pass", `source=${rules.source} content=${rules.content}`)
+else if (rulesWarnings.length) {
+  addCheck(
+    "rules",
+    "warn",
+    `${rulesWarnings.join("; ")}; fallback source=${rules.source} content=${rules.content}`,
+  )
+} else addCheck("rules", "pass", `source=${rules.source} content=${rules.content}`)
 
 const boostErrors = []
-const boost = resolveBoostAsset(selectedPreset, boostErrors)
+const boostWarnings = []
+const boost = resolveBoostAsset(selectedPreset, boostErrors, boostWarnings)
 if (boostErrors.length) addCheck("boost", "fail", boostErrors.join("; "))
-else addCheck("boost", "pass", `source=${boost.source} content=${boost.content}`)
+else if (boostWarnings.length) {
+  addCheck(
+    "boost",
+    "warn",
+    `${boostWarnings.join("; ")}; fallback source=${boost.source} content=${boost.content}`,
+  )
+} else addCheck("boost", "pass", `source=${boost.source} content=${boost.content}`)
 
 // 6. block-budget
 const maxBlockBytes = effective.inject.maxBlockBytes

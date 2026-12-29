@@ -198,6 +198,35 @@ test("doctor resolves --model presets and warns when no preset matches", (t) => 
   assert.equal(unmatchedChecks.preset.detail, "no preset matched")
 })
 
+test("doctor warns (exit 0) when the matched preset rulesFile/boostFile is missing or unsafe", (t) => {
+  const { ws, cfgDir, home } = makeWorkspace()
+  t.after(() => cleanup(ws, home))
+  writeConfig(cfgDir, {
+    enabled: true,
+    agents: ["build"],
+    presets: [{ match: "m/x", rulesFile: "presets/missing.md", boostFile: "../escape.md" }],
+  })
+  fs.writeFileSync(path.join(cfgDir, "rules.md"), "WS-RULES\n", "utf8")
+  // File the unsafe preset path would reach if traversal were allowed.
+  fs.writeFileSync(path.join(ws, ".opencode", "escape.md"), "ESCAPED", "utf8")
+
+  const { res, report } = runDoctor(["--workspace", ws, "--home", home, "--model", "m/x"], { home })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(report.ok, true)
+  const checks = byId(report)
+  assert.equal(checks.preset.status, "pass")
+  assert.equal(checks.rules.status, "warn")
+  assert.match(checks.rules.detail, /preset rulesFile not found/)
+  assert.match(checks.rules.detail, /presets\/missing\.md/)
+  assert.match(checks.rules.detail, /fallback source=workspace/)
+  assert.equal(checks.boost.status, "warn")
+  assert.match(checks.boost.detail, /preset boostFile rejected \(unsafe path\)/)
+  assert.match(checks.boost.detail, /\.\.\/escape\.md/)
+  assert.match(checks.boost.detail, /fallback source=builtin/)
+  assert.equal(JSON.stringify(report).includes("ESCAPED"), false)
+  assert.equal(report.summary.fail, 0)
+})
+
 test("doctor reads loaded telemetry, hook failures, audit errors and host version", (t) => {
   const { ws, cfgDir, home } = makeWorkspace()
   t.after(() => cleanup(ws, home))
