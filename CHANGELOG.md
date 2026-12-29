@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-29
 
 ### Added
 
@@ -215,9 +215,9 @@
   names and 4096-char truncated string fields; tools parsing `audit.log` must
   tolerate the new envelope field and truncated values.
 
-## 0.4.0 — 2026-12-26
+### 2026-12-26 round (included in 0.4.0)
 
-### Added
+#### Added
 
 - Type checking: `tsconfig.json` (strict, `noEmit`, `allowImportingTsExtensions`,
   NodeNext; includes `*.ts`, `core/**/*.ts`, `runtime/**/*.ts`, `types/**/*.d.ts`),
@@ -335,7 +335,7 @@
   `package.json` version check and typecheck; `.gitignore` adds `*.tgz` and
   `*.tmp-*`.
 
-### Changed
+#### Changed
 
 - Refactor (module split)
 - Split the previous 48 KB `lib.ts` into 15 pure modules under `core/`
@@ -386,7 +386,7 @@
   usage, `REFUSAL_PATTERNS` count (55), synthetic metadata `{attempt, frame}`,
   and host-hardening wording with the code.
 
-### Fixed
+#### Fixed
 
 - CI test fix: the symlink guard test in `runtime/audit-hardening.test.ts` now
   asserts with `fs.lstatSync` (was `fs.statSync`, which follows symlinks so
