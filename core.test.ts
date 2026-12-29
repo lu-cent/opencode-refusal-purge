@@ -64,6 +64,14 @@ const RUNTIME_EXPORTS = [
   "protectionFloorFrom",
   "shellCommandCandidates",
   "systemHasRetryEscalationMarker",
+  "REFUSAL_THRESHOLD",
+  "REFUSAL_FUZZY_LOW",
+  "REFUSAL_FUZZY_HIGH",
+  "detectResponse",
+  "isRefusalLabel",
+  "buildJudgePrompt",
+  "parseJudgeAnswer",
+  "summarizeDetections",
 ]
 
 test("lib.ts re-exports every public runtime symbol", () => {
