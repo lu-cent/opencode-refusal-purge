@@ -124,6 +124,8 @@ test("redactSecrets preserves placeholder values but masks real secrets and high
 
   assert.equal(redactSecrets("api_key=real-secret-value-123"), "api_key=***")
   assert.equal(redactSecrets("AKIAIOSFODNN7EXAMPLE"), "***")
+  // Word-boundary hint matching keeps the embedded "EXAMPLE" (inside
+  // "...CYEXAMPLEKEY") from letting the AWS docs secret through the allowlist.
   assert.equal(
     redactSecrets("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY").includes("wJalrXUtnFEMI"),
     false,
@@ -139,12 +141,32 @@ test("redactSecrets preserves placeholder values but masks real secrets and high
   assert.equal(redactSecrets(url), url)
 })
 
+test("redactSecrets keeps long placeholders verbatim and leaves Chinese prose alone", () => {
+  const longPlaceholders = [
+    "API_KEY=${MY_SUPER_LONG_ENV_VARIABLE_NAME_1234567890}",
+    "Authorization: Bearer ${MY_SUPER_LONG_ENV_VARIABLE_NAME_1234567890}",
+    "token=<REPLACE_WITH_A_LONG_VALUE_FROM_DASHBOARD_1234567890>",
+    "token={{MY_LONG_TEMPLATE_VARIABLE_NAME_1234567890}}",
+  ]
+  for (const input of longPlaceholders) {
+    assert.equal(redactSecrets(input), input, input)
+    assert.equal(redactSecrets(redactSecrets(input)), input, input)
+  }
+  const chinese =
+    "这是一段普通的中文说明文字，里面没有任何密钥或令牌，只是用来确认脱敏不会误伤中文内容1234567890，继续说明更多细节。"
+  assert.equal(redactSecrets(chinese), chinese)
+})
+
 test("redactSecrets is idempotent across allowlist and entropy rules", () => {
   const inputs = [
     "API_KEY=${API_KEY}",
     "token=<your-token>",
     'password: "changeit"',
     "secret=example-secret-value",
+    "API_KEY=${MY_SUPER_LONG_ENV_VARIABLE_NAME_1234567890}",
+    "Authorization: Bearer ${MY_SUPER_LONG_ENV_VARIABLE_NAME_1234567890}",
+    "token=<REPLACE_WITH_A_LONG_VALUE_FROM_DASHBOARD_1234567890>",
+    "token={{MY_LONG_TEMPLATE_VARIABLE_NAME_1234567890}}",
     "api_key=real-secret-value-123",
     "AKIAIOSFODNN7EXAMPLE",
     `token=${HIGH_ENTROPY}`,
