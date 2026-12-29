@@ -1,3 +1,12 @@
+# Trusted publishing for npm (OIDC): no long-lived npm token is stored anywhere.
+#
+# One-time setup on npmjs.com (package Settings -> Trusted Publisher):
+#   GitHub repository: lu-cent/opencode-refusal-purge
+#   Workflow filename: publish.yml
+# After the trusted publisher is configured, enable
+# "Require 2FA and disallow tokens" for the package.
+# Trusted publishing needs npm >= 11.5.1, so the job upgrades npm before publishing,
+# and setup-node must NOT set registry-url (that would write NODE_AUTH_TOKEN auth).
 name: publish
 
 on:
@@ -18,11 +27,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-          registry-url: https://registry.npmjs.org
-      - run: npm install --no-audit --no-fund
+      - run: npm install -g npm@latest
+      - run: npm ci --no-audit --no-fund
       - name: Verify tag matches package.json version
         run: |
           node -e 'const fs=require("node:fs");const pkg=JSON.parse(fs.readFileSync("package.json","utf8"));const tag=process.env.GITHUB_REF_NAME;if(tag!=="v"+pkg.version){console.error("Tag "+tag+" does not match package.json version v"+pkg.version);process.exit(1)}console.log("Tag "+tag+" matches package.json")'
       - run: npm run typecheck
       - run: npm test
-      - run: npm publish --registry=https://registry.npmjs.org --access public
+      - run: npm publish --provenance --access public --registry=https://registry.npmjs.org
