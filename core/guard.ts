@@ -43,6 +43,35 @@ const BACKSLASH_RE = /\\/g
 const SHELL_SPECIAL_RE = /[\\'"$\[\]{}*?+]/
 const MAX_VALUE_SCAN = 2000
 
+// Bounded scan limits for compound-command / obfuscation expansion: pathological
+// inputs (thousands of separators or nested substitutions) must stay linear.
+const MAX_COMPOUND_FRAGMENTS = 256
+const MAX_SEGMENT_SCAN_STEPS = 200_000
+const MAX_NESTED_DEPTH = 5
+const MAX_RESCAN_DEPTH = 3
+const MAX_BASE64_DEPTH = 2
+const MAX_BASE64_TOKEN_LEN = 8192
+const MAX_PAREN_SCAN = 4096
+const MAX_PAREN_DEPTH = 64
+const COMPOUND_SPLIT_RE = /[;&|\r\n]+/
+const IFS_RE = /\$\{IFS\}|\$IFS(?![A-Za-z0-9_])/g
+const BASE64_TOKEN_SPLIT_RE = /[\s|;&<>()'"`]+/
+const BASE64_TOKEN_RE = /^[A-Za-z0-9+/]+={0,2}$/
+const BASE64_PRINTABLE_RE = /^[\x09\x0a\x0d\x20-\x7e]+$/
+const BASE64_WORD_RE = /\bbase64\b/i
+const BASE64_DECODE_FLAG_RE = /(?:^|\s)(?:-d|--decode|-D)(?=\s|<|\||&|;|$)/
+const BASE64_INTERPRETER_RE = /\b(?:sh|bash|zsh|dash|pwsh|powershell|python3?|node|eval)\b/i
+const LONG_FLAG_VALUE_RE = /--[A-Za-z0-9][A-Za-z0-9_-]*=(?:"([^"]*)"|'([^']*)'|([^\s"']+))/g
+const LONG_PATH_FLAG_RE =
+  /--(?:output-document|output|directory|config|file)(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s"'`;|&)<>]+))/g
+const SHORT_PATH_FLAG_RE = /(?:^|[\s"'`(])-[oOCTDI]([^\s"'`;|&)<>]+)/g
+const SHELL_INTERPRETER_RE = /^(?:sh|bash|zsh|dash|pwsh|powershell|python|python3|node)$/
+const INTERPRETER_FLAG_RE = /^\s*(?:-c|-command|-e)(?:\s+|$)/i
+const WORD_STOP_RE = /[\s;&|<>()'"`]/
+const TRAILING_SEGMENT_RE = /[ .](?:\/|$)/
+const WINDOWS_UNC_DEVICE_PREFIX = "//?/unc/"
+const WINDOWS_DEVICE_PREFIX = "//?/"
+
 const STRING_LITERAL_RE = /'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"/
 const STRING_LITERAL_SOURCE = STRING_LITERAL_RE.source
 const STRING_CONCAT_CHAIN_RE = new RegExp(
@@ -283,14 +312,217 @@ function normalizeShellText(command: string): string {
   return text
 }
 
+type GuardScanDepths = {
+  nested: number
+  rescan: number
+  base64: number
+}
+
+type GuardScanState = {
+  push: (token: string) => void
+  fragmentCount: number
+  budget: number
+  seenFragments: Set<string>
+  tokenized: Set<string>
+}
+
+/** Legacy token split, then hardened normalization tokens when shell syntax is present. */
+function scanTokensInto(text: string, push: (token: string) => void): void {
+  const legacy = text.split(TOKEN_SPLIT_RE)
+  for (let i = 0; i < legacy.length; i++) push(legacy[i])
+  if (SHELL_SPECIAL_RE.test(text)) {
+    const normalized = normalizeShellText(text)
+    const hardened = normalized.split(HARDENED_TOKEN_SPLIT_RE)
+    for (let i = 0; i < hardened.length; i++) push(hardened[i])
+  }
+}
+
+function unwrapMatchingQuote(text: string): string {
+  if (text.length < 2) return text
+  const first = text[0]
+  if (first !== "'" && first !== '"') return text
+  if (text[text.length - 1] !== first) return text
+  // Only strip when the opening quote closes at the very end.
+  if (text.indexOf(first, 1) !== text.length - 1) return text
+  return text.slice(1, -1)
+}
+
+/** Payload of `eval`/`source`/`.` or `interp -c/-e/-Command`, if the segment is one. */
+function rescanPayload(text: string): string | null {
+  let end = 0
+  while (end < text.length && text[end] === " ") end++
+  const start = end
+  while (end < text.length && !WORD_STOP_RE.test(text[end])) end++
+  const word = text.slice(start, end)
+  const lower = word.toLowerCase()
+  if (lower === "eval" || lower === "source" || word === ".") {
+    return unwrapMatchingQuote(text.slice(end).trim())
+  }
+  const base = lower.slice(lower.lastIndexOf("/") + 1)
+  if (!SHELL_INTERPRETER_RE.test(base)) return null
+  const rest = text.slice(end)
+  const flag = INTERPRETER_FLAG_RE.exec(rest)
+  if (flag === null) return null
+  return unwrapMatchingQuote(rest.slice(flag[0].length).trim())
+}
+
+/** Common value forms of long flags (`--flag=value`) and attached short path flags (`-C.env`). */
+function scanFlagValues(text: string, push: (token: string) => void): void {
+  for (const re of [LONG_FLAG_VALUE_RE, LONG_PATH_FLAG_RE, SHORT_PATH_FLAG_RE]) {
+    re.lastIndex = 0
+    let match = re.exec(text)
+    while (match !== null) {
+      const value = match[1] ?? match[2] ?? match[3]
+      if (value !== undefined && value.length > 0 && !value.includes("://")) push(value)
+      if (match.index === re.lastIndex) re.lastIndex++
+      match = re.exec(text)
+    }
+  }
+}
+
+/** Decoded base64 payloads from a command that pipes base64 -d into an interpreter. */
+function extractBase64Payloads(text: string): string[] {
+  if (!BASE64_WORD_RE.test(text) || !BASE64_DECODE_FLAG_RE.test(text)) return []
+  if (!BASE64_INTERPRETER_RE.test(text)) return []
+  const out: string[] = []
+  const pieces = text.split(BASE64_TOKEN_SPLIT_RE)
+  for (let i = 0; i < pieces.length; i++) {
+    const token = pieces[i]
+    if (token.length < 8 || token.length > MAX_BASE64_TOKEN_LEN) continue
+    if (token.length % 4 !== 0 || !BASE64_TOKEN_RE.test(token)) continue
+    try {
+      const decoded = Buffer.from(token, "base64").toString("latin1")
+      if (decoded.length > 0 && BASE64_PRINTABLE_RE.test(decoded)) out.push(decoded)
+    } catch {
+      /* invalid base64 is skipped silently */
+    }
+  }
+  return out
+}
+
+function findMatchingParen(text: string, openEnd: number, state: GuardScanState): number {
+  let depth = 1
+  const limit = Math.min(text.length, openEnd + MAX_PAREN_SCAN)
+  for (let i = openEnd; i < limit; i++) {
+    if (state.budget <= 0) return -1
+    state.budget--
+    const code = text.charCodeAt(i)
+    if (code === 40) {
+      depth++
+      if (depth > MAX_PAREN_DEPTH) return -1
+    } else if (code === 41) {
+      depth--
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+/** Direct `$(...)`, backtick, `<(...)`/`>(...)` and subshell `( ... )` bodies of one text. */
+function extractNestedTexts(text: string, state: GuardScanState): string[] {
+  const out: string[] = []
+  let i = 0
+  while (i < text.length && out.length < MAX_COMPOUND_FRAGMENTS) {
+    if (state.budget <= 0) break
+    state.budget--
+    const code = text.charCodeAt(i)
+    let inner: string | null = null
+    let next = i + 1
+    if (code === 96) {
+      const close = text.indexOf("`", i + 1)
+      if (close > i + 1) {
+        inner = text.slice(i + 1, close)
+        next = close + 1
+      }
+    } else if ((code === 36 || code === 60 || code === 62) && text.charCodeAt(i + 1) === 40) {
+      const close = findMatchingParen(text, i + 2, state)
+      if (close !== -1) {
+        inner = text.slice(i + 2, close)
+        next = close + 1
+      }
+    } else if (code === 40) {
+      const close = findMatchingParen(text, i + 1, state)
+      if (close !== -1) {
+        inner = text.slice(i + 1, close)
+        next = close + 1
+      }
+    }
+    if (inner !== null) {
+      const trimmed = inner.trim()
+      if (trimmed.length > 0) out.push(trimmed)
+      i = next
+    } else {
+      i++
+    }
+  }
+  return out
+}
+
+function processGuardSegment(segment: string, depths: GuardScanDepths, state: GuardScanState): void {
+  if (!segment || state.fragmentCount >= MAX_COMPOUND_FRAGMENTS || state.budget <= 0) return
+  const text = segment.replace(IFS_RE, " ").trim()
+  if (!text || state.seenFragments.has(text)) return
+  state.seenFragments.add(text)
+  state.fragmentCount++
+  state.budget -= text.length
+  if (!state.tokenized.has(text)) {
+    state.tokenized.add(text)
+    scanTokensInto(text, state.push)
+  }
+  scanFlagValues(text, state.push)
+  if (depths.rescan < MAX_RESCAN_DEPTH) {
+    const payload = rescanPayload(text)
+    if (payload !== null && payload.length > 0) {
+      processGuardText(payload, { nested: depths.nested, rescan: depths.rescan + 1, base64: depths.base64 }, state)
+    }
+  }
+}
+
+function processGuardText(text: string, depths: GuardScanDepths, state: GuardScanState): void {
+  if (!text || state.fragmentCount >= MAX_COMPOUND_FRAGMENTS || state.budget <= 0) return
+  if (depths.nested < MAX_NESTED_DEPTH) {
+    const nested = extractNestedTexts(text, state)
+    for (let i = 0; i < nested.length; i++) {
+      processGuardText(
+        nested[i],
+        { nested: depths.nested + 1, rescan: depths.rescan, base64: depths.base64 },
+        state,
+      )
+    }
+  }
+  if (depths.base64 < MAX_BASE64_DEPTH) {
+    const decoded = extractBase64Payloads(text)
+    for (let i = 0; i < decoded.length; i++) {
+      processGuardText(
+        decoded[i],
+        { nested: depths.nested, rescan: depths.rescan, base64: depths.base64 + 1 },
+        state,
+      )
+    }
+  }
+  const segments = text.split(COMPOUND_SPLIT_RE)
+  if (segments.length > MAX_COMPOUND_FRAGMENTS) {
+    // Keep both ends so a trailing payload after thousands of separators is still scanned.
+    const half = MAX_COMPOUND_FRAGMENTS >> 1
+    for (let i = 0; i < half; i++) processGuardSegment(segments[i], depths, state)
+    for (let i = segments.length - half; i < segments.length; i++) processGuardSegment(segments[i], depths, state)
+    return
+  }
+  for (let i = 0; i < segments.length; i++) processGuardSegment(segments[i], depths, state)
+}
+
 /**
  * Shell-ish token candidates for a command/resource string: first the legacy
- * tokenizer overflow (preserves existing target values), then tokens from a
+ * tokenizer output (preserves existing target values), then tokens from a
  * hardened normalization pass (quote concatenation, backslash escapes, ANSI-C
- * quoting, brace/bracket globs, wildcard preservation, literal concatenation).
+ * quoting, brace/bracket globs, wildcard preservation, literal concatenation),
+ * then compound-command, nested-substitution, `$IFS`, eval/interpreter,
+ * base64-decoded and path-flag value candidates.
  */
 export function shellCommandCandidates(command: string): string[] {
-  const raw = String(command ?? "")
+  // Expand `$IFS`/`${IFS}` before tokenizing: shell word-splitting turns
+  // `$IFS.env` into `.env`, not into a literal `IFS.env` token.
+  const raw = String(command ?? "").replace(IFS_RE, " ")
   const out: string[] = []
   const seen = new Set<string>()
   const push = (token: string): void => {
@@ -298,13 +530,15 @@ export function shellCommandCandidates(command: string): string[] {
     seen.add(token)
     out.push(token)
   }
-  const legacy = raw.split(TOKEN_SPLIT_RE)
-  for (let i = 0; i < legacy.length; i++) push(legacy[i])
-  if (SHELL_SPECIAL_RE.test(raw)) {
-    const normalized = normalizeShellText(raw)
-    const hardened = normalized.split(HARDENED_TOKEN_SPLIT_RE)
-    for (let i = 0; i < hardened.length; i++) push(hardened[i])
+  scanTokensInto(raw, push)
+  const state: GuardScanState = {
+    push,
+    fragmentCount: 0,
+    budget: MAX_SEGMENT_SCAN_STEPS,
+    seenFragments: new Set<string>(),
+    tokenized: new Set<string>([raw]),
   }
+  processGuardText(raw, { nested: 0, rescan: 0, base64: 0 }, state)
   return out
 }
 
@@ -332,6 +566,51 @@ function normalizeGuardText(value: string): string {
   return value.indexOf("\\") === -1 ? value : value.replace(BACKSLASH_RE, "/")
 }
 
+/** Truncate NTFS alternate data streams (`file:stream`), keeping the drive colon. */
+function stripNtfsAds(text: string): string {
+  if (text.indexOf(":") === -1 || text.indexOf("://") !== -1) return text
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) !== 58) continue
+    if (i === 1 && /^[A-Za-z]$/.test(text[0])) continue
+    return text.slice(0, i)
+  }
+  return text
+}
+
+/** Windows strips trailing dots/spaces per segment; `.`/`..` traversal segments stay intact. */
+function stripTrailingDotsSpaces(text: string): string {
+  if (!TRAILING_SEGMENT_RE.test(text)) return text
+  const segments = text.split("/")
+  let changed = false
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]
+    if (seg === "." || seg === "..") continue
+    const trimmed = seg.replace(/[ .]+$/, "")
+    if (trimmed !== seg) {
+      segments[i] = trimmed
+      changed = true
+    }
+  }
+  return changed ? segments.join("/") : text
+}
+
+/**
+ * Normalized variant of a slash-normalized path: drops `\\?\` / `\\?\UNC\`
+ * device prefixes, NTFS ADS suffixes and per-segment trailing dots/spaces.
+ * Returns null when nothing changes; callers keep the original variant too.
+ */
+function normalizeWindowsPathVariant(text: string): string | null {
+  let out = text
+  if (out.toLowerCase().startsWith(WINDOWS_UNC_DEVICE_PREFIX)) {
+    out = "//" + out.slice(WINDOWS_UNC_DEVICE_PREFIX.length)
+  } else if (out.startsWith(WINDOWS_DEVICE_PREFIX)) {
+    out = out.slice(WINDOWS_DEVICE_PREFIX.length)
+  }
+  out = stripNtfsAds(out)
+  out = stripTrailingDotsSpaces(out)
+  return out === text ? null : out
+}
+
 function makeGuardCandidate(normalized: string): GuardValueCandidate | null {
   if (!normalized) return null
   const base = baseName(normalized)
@@ -344,6 +623,14 @@ function makeGuardCandidate(normalized: string): GuardValueCandidate | null {
   }
 }
 
+function pushVariantCandidate(out: GuardValueCandidate[], seen: Set<string>, normalized: string): void {
+  if (seen.has(normalized)) return
+  const candidate = makeGuardCandidate(normalized)
+  if (candidate === null) return
+  seen.add(normalized)
+  out.push(candidate)
+}
+
 /**
  * Short values are scanned whole (same as before). Oversized values are no
  * longer skipped (fail-open): scan the leading and trailing windows so a
@@ -351,17 +638,22 @@ function makeGuardCandidate(normalized: string): GuardValueCandidate | null {
  */
 function valueCandidates(value: string): GuardValueCandidate[] {
   if (value.length <= MAX_VALUE_SCAN) {
-    const candidate = makeGuardCandidate(normalizeGuardText(value))
-    return candidate === null ? [] : [candidate]
+    const normalized = normalizeGuardText(value)
+    const candidate = makeGuardCandidate(normalized)
+    if (candidate === null) return []
+    const variant = normalizeWindowsPathVariant(normalized)
+    if (variant === null) return [candidate]
+    const variantCandidate = makeGuardCandidate(variant)
+    return variantCandidate === null ? [candidate] : [candidate, variantCandidate]
   }
-  const head = normalizeGuardText(value.slice(0, MAX_VALUE_SCAN))
-  const tail = normalizeGuardText(value.slice(-MAX_VALUE_SCAN))
   const out: GuardValueCandidate[] = []
-  const headCandidate = makeGuardCandidate(head)
-  if (headCandidate !== null) out.push(headCandidate)
-  if (tail !== head) {
-    const tailCandidate = makeGuardCandidate(tail)
-    if (tailCandidate !== null) out.push(tailCandidate)
+  const seen = new Set<string>()
+  const windows = [value.slice(0, MAX_VALUE_SCAN), value.slice(-MAX_VALUE_SCAN)]
+  for (let w = 0; w < windows.length; w++) {
+    const normalized = normalizeGuardText(windows[w])
+    pushVariantCandidate(out, seen, normalized)
+    const variant = normalizeWindowsPathVariant(normalized)
+    if (variant !== null) pushVariantCandidate(out, seen, variant)
   }
   return out
 }
@@ -442,18 +734,28 @@ function isProtectedValue(compiled: CompiledGuardList, value: string): boolean {
  * Find the first protected path/shell target in a tool `execute.before` payload.
  * Uses the same `except` list as permission relax (so ask-only exceptions stay protected),
  * with optional `guardIgnore` templates (e.g. .env.example) always allowed.
+ * `options.protect` is a hard protection list: same matching rules, but guardIgnore
+ * never exempts it and it applies even when `except` is empty.
  */
 export function findToolGuardMatch(
   except: readonly string[],
   guardIgnore: readonly string[],
   tool: string,
   input: unknown,
+  options?: { protect?: readonly string[] },
 ): { kind: "path" | "command"; target: string } | null {
   const exceptList = Array.isArray(except) ? except : EMPTY_GUARD_LIST
   const ignoreList = Array.isArray(guardIgnore) ? guardIgnore : EMPTY_GUARD_LIST
+  const protectRaw = options?.protect
+  const protectList: readonly unknown[] = Array.isArray(protectRaw) ? protectRaw : EMPTY_GUARD_LIST
   const compiled = compileGuardList(exceptList, ignoreList)
-  const patterns = compiled.patterns
-  if (patterns.length === 0) return null
+  const protectCompiled = protectList === EMPTY_GUARD_LIST ? null : compileGuardList(protectList, EMPTY_GUARD_LIST)
+  const hasProtect = protectCompiled !== null && protectCompiled.patterns.length > 0
+  if (compiled.patterns.length === 0 && !hasProtect) return null
+  const isProtected = (value: string): boolean => {
+    if (compiled.patterns.length > 0 && isProtectedValue(compiled, value)) return true
+    return hasProtect && isProtectedValue(protectCompiled as CompiledGuardList, value)
+  }
 
   const commands: string[] = []
   let firstSeen: string | null = null
@@ -472,7 +774,7 @@ export function findToolGuardMatch(
       if (seen.has(value)) return null
       seen.add(value)
     }
-    return isProtectedValue(compiled, value) ? { kind: "path", target: value } : null
+    return isProtected(value) ? { kind: "path", target: value } : null
   }
   const pushCommand = (value: unknown) => {
     if (typeof value === "string" && value.trim()) commands.push(value)
@@ -517,7 +819,7 @@ export function findToolGuardMatch(
   for (let c = 0; c < commands.length; c++) {
     const tokens = shellCommandCandidates(commands[c])
     for (let t = 0; t < tokens.length; t++) {
-      if (isProtectedValue(compiled, tokens[t])) return { kind: "command", target: tokens[t] }
+      if (isProtected(tokens[t])) return { kind: "command", target: tokens[t] }
     }
   }
   return null
