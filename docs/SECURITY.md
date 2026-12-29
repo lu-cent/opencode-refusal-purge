@@ -1,5 +1,7 @@
 # Security notes
 
+[Back to README](../README.md) · [Docs index](README.md)
+
 `opencode-refusal-purge` is an operator-side OpenCode V2 plugin: it injects a work-contract prompt, sanitizes refusal rhetoric, retries refusals, and relaxes ask-only permissions. This document records its trust boundaries, what its guard does and does not enforce, how it maps to the 2026 OWASP lists, and the guarantees of its audit, snapshot and release tooling. It describes the current implementation; it is not a security certification.
 
 ## Threat model and trust boundaries

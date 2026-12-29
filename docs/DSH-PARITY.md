@@ -1,5 +1,7 @@
 # dsh-purge v1.8.23 parity notes
 
+[Back to README](../README.md) · [Docs index](README.md)
+
 This page records what `opencode-refusal-purge` does and does not port from [dsh-purge](https://github.com/kingcharleslzy-ai/dsh-purge) (MIT). It is a parity map, not a claim of full equivalence.
 
 > Module layout note (2026-12-29): `lib.ts` is a barrel of 17 `export * from "./core/*.ts"` lines re-exporting 17 pure modules under `core/*` (current 71 runtime exports = 22 constants + 49 functions, plus type/interface exports including `ProtectionFloor`, `SanitizedPart`, `ResponseLabel`, `DetectResult`, `DetectionMetrics`), and `engine.ts` only assembles `runtime/{audit,config-store,retry,http-arm,snapshot}`. Typecheck: `npm run typecheck` (`tsc --noEmit`, strict/NodeNext; `tsconfig.json` + `types/opencode-plugin.d.ts` ambient declaration for `@opencode/plugin`; devDependencies `typescript` ^7.1.2 and `@types/node` ^26.6.12; both CI workflows run `npm install --no-audit --no-fund` + `npm run typecheck` before tests). Tests: 264 (259 pass / 5 platform skips / 0 fail, 16 test files).
