@@ -83,6 +83,8 @@ export function snapshotRoot(workspaceDir: string): string {
 
 // Only [A-Za-z0-9._-] survives; runs of dots collapse and edge dots are trimmed so an
 // adversarial --name can never produce an id that fails ID_RE or a Windows-unsafe dir.
+// Trailing dots are trimmed again after the length slice: the 32nd char may be ".", and a
+// directory name ending in "." loses the dot on Windows (listed id would not restore).
 function sanitizeName(name: string | undefined): string {
   if (typeof name !== "string") return ""
   return name
@@ -90,6 +92,7 @@ function sanitizeName(name: string | undefined): string {
     .replace(/\.{2,}/g, ".")
     .replace(/^\.+|\.+$/g, "")
     .slice(0, MAX_NAME_LENGTH)
+    .replace(/\.+$/g, "")
 }
 
 function timestampId(now: Date): string {
@@ -287,6 +290,25 @@ function assertNotSymlink(stat: Stats | null, label: string): void {
   if (stat?.isSymbolicLink()) throw new Error(`refusing symlinked ${label}`)
 }
 
+// Rejects symlinks in any existing path component between the base directory (workspace or
+// home) and the scope config dir (e.g. .opencode, .opencode/refusal-purge): a linked
+// component would redirect writes outside the workspace/home tree without the target file
+// itself being a symlink. Missing components stop the walk (they are created on write).
+function assertNoSymlinkComponents(baseDir: string, scopeDir: string): void {
+  const rel = path.relative(baseDir, scopeDir)
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`restore config directory escapes base directory: ${scopeDir}`)
+  }
+  let current = baseDir
+  for (const part of rel.split(path.sep)) {
+    current = path.join(current, part)
+    const stat = lstatEntry(current)
+    if (!stat) return
+    if (stat.isSymbolicLink()) throw new Error(`refusing symlinked path component: ${current}`)
+    if (!stat.isDirectory()) throw new Error(`restore path component is not a directory: ${current}`)
+  }
+}
+
 interface ValidatedShard {
   entry: SnapshotFileEntry
   data: Buffer
@@ -355,6 +377,7 @@ export function restoreSnapshot(opts: {
     opts.restoreGlobal === true && typeof opts.homeDir === "string" && opts.homeDir.trim() !== ""
   const wsDir = workspaceConfigDir(workspace)
   const glDir = restoreGlobal ? globalConfigDir(opts.homeDir as string) : null
+  const checkedScopeDirs = new Set<string>()
   const plans: RestorePlan[] = []
   for (const shard of shards) {
     const { entry, data } = shard
@@ -364,6 +387,11 @@ export function restoreSnapshot(opts: {
     const relTarget = path.relative(scopeDir, target)
     if (!relTarget || relTarget.startsWith("..") || path.isAbsolute(relTarget)) {
       throw new Error(`restore target escapes config directory: ${entry.rel}`)
+    }
+    if (!checkedScopeDirs.has(scopeDir)) {
+      const baseDir = entry.source === "workspace" ? workspace : path.resolve(opts.homeDir as string)
+      assertNoSymlinkComponents(baseDir, scopeDir)
+      checkedScopeDirs.add(scopeDir)
     }
     assertNotSymlink(lstatEntry(scopeDir), "config directory")
     const targetStat = lstatEntry(target)
