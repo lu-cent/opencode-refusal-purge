@@ -302,10 +302,13 @@ export function createRetryController(deps: RetryDeps): RetryController {
       }
       // A provider-side refusal observed on http.response is one-shot: consume it on the
       // next in-scope event, but let text/finish signals take precedence when both exist.
+      // Ruling: a stale note from a previous turn must not retry a compliant reply — the
+      // note only becomes a finish-mode signal while the evaluated turn has no answer text.
       const note = providerRefusals.get(sessionID)
       if (note) providerRefusals.delete(sessionID)
+      const hasAnswerText = typeof text === "string" && text.trim().length > 0
       const signal: RefusalSignal | null =
-        textSignal ?? finishSignal ?? (note ? { patternId: `http:${note.reason}`, mode: "finish" } : null)
+        textSignal ?? finishSignal ?? (note && !hasAnswerText ? { patternId: `http:${note.reason}`, mode: "finish" } : null)
       if (!signal) {
         if (type === "session.execution.succeeded") {
           removeInstructions(sessionID)

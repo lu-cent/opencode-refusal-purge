@@ -1225,14 +1225,17 @@ test("provider refusal notes trigger a finish-mode retry once and clear on reset
   await h.emit("session.execution.succeeded", s)
   assert.equal(h.synthetics.length, 2)
 
-  // A pending note drives a finish-mode retry even when the visible reply looks compliant.
+  // Ruling: a stale pending note must NOT retry a compliant non-empty reply; it is
+  // consumed anyway so it cannot leak into a later empty turn.
   h.controller.noteProviderRefusal({ sessionID: s, reason: "refusal" })
   h.setAssistant(s, "ok2", "Here is the implementation you requested.")
   await h.emit("session.execution.succeeded", s)
-  retry = h.audits.filter((e) => e.event === "retry").at(-1)
-  assert.equal(retry?.refusalPattern, "http:refusal")
-  assert.equal(retry?.refusalMode, "finish")
-  assert.equal(h.synthetics.length, 3)
+  assert.equal(h.synthetics.length, 2)
+  assert.equal(h.audits.filter((e) => e.event === "retry").length, 2)
+  // Note was consumed: a following empty success does not retry from the stale note.
+  h.contexts.set(s, [])
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 2)
 })
 
 test("retry delivery instructions puts a keyed instruction and removes it on reset paths", async () => {
