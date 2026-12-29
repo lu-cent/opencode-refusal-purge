@@ -24,7 +24,10 @@
     "position": "front",
     "maxBlockBytes": 65536,
     // 末尾追加 boost 段（boost.md / 内置）：answer-first + 要现在执行吗？+ 多轮重申
-    "boost": true
+    "boost": true,
+    // 设为 true 时仅在命中 presets 才注入：未命中则 context 跳过规则块与 boost、compaction 跳过保底块，
+    // 并在 audit 记 injectSkipped:"no-preset"（context 需 inject.enabled=true，compaction 需 compaction=true）
+    "onlyWithPreset": false
   },
   // 分模型 prompt preset：按 provider/model 或 model id 通配选择规则/boost 文件（相对本配置目录）；
   // 可选 variant 会在 experimental.model.resolve 强制该模型请求变体（例如 qoder-cn/dfmodel 用 max）
@@ -40,11 +43,16 @@
   "permission": {
     // 只把 ask 提升为 allow；显式 configured/managed deny 永远优先且不经过 hook
     "escalateAsk": true,
-    "actions": ["*"],
+    // 默认只读白名单（Breaking）：shell/edit 等保持 ask；要旧的全量 ask→allow 请显式写 ["*"]
+    "actions": ["read", "glob", "grep", "list", "search", "websearch", "webfetch"],
     // 不希望自动放行的审批：默认保留 *.env / *.env.* 的询问（仅对进入 evaluate 且资源可匹配的动作；read/grep/glob 等限制见 README）
     "except": ["*.env", "*.env.*"],
     "guard": true,
-    "guardIgnore": ["*.env.example", "*.env.sample", "*.env.template", "*.env.dist"]
+    "guardIgnore": ["*.env.example", "*.env.sample", "*.env.template", "*.env.dist"],
+    // 硬保护路径：guard 命中即阻断且 guardIgnore 不能豁免；worktree 的 .git 文件解析出的 gitdir 指针启动时自动追加
+    "protect": [".git", "*.git/*", ".opencode/refusal-purge", "*.opencode/refusal-purge/*"],
+    // opt-in：每会话首个 context 调用 ctx.session.update 把 protect 写成会话 deny 规则（依赖宿主 last-match-wins 与子会话继承）
+    "sessionDeny": false
   },
   "retry": {
     // 命中拒答话术时按 messages 逐级重试（默认三段 nudge → fiction → decompose）
@@ -54,7 +62,21 @@
     // "continueText": "继续",
     // 可选：在指定 attempt 起把下一次 primary 请求切到备用模型（"providerID/modelID[#variant]"）
     "modelFallback": [],
-    "fallbackAfter": 1
+    "fallbackAfter": 1,
+    // 续跑投递：synthetic（ctx.session.synthetic）/ instructions（ctx.session.instructions.entry.put/remove，key refusal-purge.retry）/ both
+    "delivery": "synthetic",
+    // 检测器：weighted（core/detect.ts 4 标签加权打分）/ regex（旧 55 条正则）
+    "detect": "weighted",
+    // 本轮有 assistant 证据时，空输出判 silent:empty 触发续跑
+    "silentRefusal": true,
+    // 加权分数落入模糊带（0.25–0.75）且宿主提供 ctx.experimental.generate.text 时做 1-token 裁决
+    "fuzzyJudge": true
+  },
+  // HTTP 臂：http.response 克隆响应后台扫描 provider 拒答；http.request 在 prefill 非空时追加 assistant prefill
+  "http": {
+    "enabled": true,
+    "kinds": ["primary"],
+    "prefill": ""
   },
   "audit": {
     "enabled": true,

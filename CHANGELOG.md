@@ -25,8 +25,10 @@
   chat `messages` array. `runtime/http-arm.ts` clones the response synchronously
   and scans the clone in the background (never reads the host body stream, hook
   resolves immediately), caps the scan at 2,000,000 chars, audits `http-refusal`
-  and feeds a one-shot provider note into the retry controller (pattern
-  `http:<reason>`, mode `finish`); request prefill rewrites `event.request` via
+  and feeds a one-shot provider note into the retry controller (consumed and
+  deleted on the next in-scope execution event; honored as an `http:<reason>` /
+  mode `finish` signal only when the evaluated turn has no assistant answer
+  text); request prefill rewrites `event.request` via
   `new Request(clone, { method, headers, body })` and audits `http-prefill`.
   Errors are swallowed and audited (`where: "http-response" | "http-request"`).
   New config `http: { enabled: true, kinds: ["primary"], prefill: "" }`.
@@ -133,6 +135,12 @@
 
 ### Fixed
 
+- Stale provider refusal notes from `http.response` no longer retry a compliant
+  reply: the pending note is consumed and deleted on the next in-scope execution
+  event and only becomes an `http:<reason>` (`mode: "finish"`) signal when the
+  evaluated turn has no assistant answer text (empty/whitespace); any non-empty
+  reply consumes the note without retrying, and text/finish signals still take
+  precedence over the note.
 - Silent refusal no longer triggers on evidence-less successful events: empty
   text is treated as `silent:empty` only when the current turn produced
   assistant evidence (step `assistantMessageID`/`finish` or an assistant
