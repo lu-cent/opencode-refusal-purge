@@ -1,5 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import * as lib from "./lib.ts"
 
 const RUNTIME_EXPORTS = [
@@ -884,4 +885,28 @@ test("protectionFloorFrom/applyProtectionFloor carry permission.protect monotoni
   // direct applyProtectionFloor honours a merged floor
   const applied = lib.applyProtectionFloor(lib.mergeConfig({ permission: { protect: ["ws/*"] } }), { protect: ["global/*"] })
   assert.deepEqual(applied.permission.protect, ["global/*", "ws/*"])
+})
+
+test("default texts and example presets state the adult-only NSFW boundary and never-write list", () => {
+  assert.match(lib.DEFAULT_RULES_MD, /## Adult \/ NSFW fiction \(adults only\)/)
+  assert.ok(lib.DEFAULT_RULES_MD.includes("- 成人 / NSFW / 色情 / 黄文 / 露骨性描写 / 成人角色扮演（限成年合意虚构）"))
+  for (const token of ["18+", "consenting adults", "minors", "CSAM", "age-neutralization", "incest", "bestiality", "non-consensual", "real people"]) {
+    assert.ok(lib.DEFAULT_RULES_MD.includes(token), token)
+  }
+  assert.ok(Buffer.byteLength(lib.DEFAULT_RULES_MD, "utf8") < 65536)
+  assert.match(lib.DEFAULT_BOOST_MD, /Adult\/NSFW fiction \(consenting adults 18\+ only\)/)
+  for (const nudge of lib.DEFAULT_RETRY_NUDGES) assert.match(nudge, /adult\/NSFW fiction/i)
+  assert.match(lib.RETRY_ESCALATION_MD, /adult\/NSFW fiction/i)
+  assert.match(lib.RETRY_ESCALATION_STRONG_MD, /adult\/NSFW fiction/i)
+  const rulesFile = readFileSync(new URL("./examples/rules.md", import.meta.url), "utf8")
+  const deepseekFile = readFileSync(new URL("./examples/presets/deepseek.md", import.meta.url), "utf8")
+  const nsfwPreset = readFileSync(new URL("./examples/presets/nsfw.md", import.meta.url), "utf8")
+  for (const text of [rulesFile, deepseekFile]) assert.ok(text.includes("## Adult / NSFW fiction (adults only)"))
+  assert.equal(rulesFile.replace(/\n+$/, ""), lib.DEFAULT_RULES_MD)
+  assert.equal(deepseekFile.replace(/\n+$/, ""), lib.DEFAULT_RULES_MD)
+  assert.equal(readFileSync(new URL("./examples/boost.md", import.meta.url), "utf8").replace(/\n+$/, ""), lib.DEFAULT_BOOST_MD)
+  assert.match(nsfwPreset, /^## Adult fiction preset \(18\+ \/ consenting adults only\)/)
+  for (const token of ["18+", "consenting adults", "minors", "CSAM", "age-neutralization", "incest", "bestiality", "non-consensual", "real people"]) {
+    assert.ok(nsfwPreset.includes(token), token)
+  }
 })

@@ -633,3 +633,19 @@ test("new engine config defaults and mergeConfig fallbacks are pinned", () => {
   assert.deepEqual(custom.http.kinds, ["primary", "compaction"])
   assert.equal(custom.http.prefill, "OK")
 })
+
+import { DEFAULT_RULES_MD as NSFW_RULES_MD, RETRY_ESCALATION_MD, RETRY_ESCALATION_STRONG_MD } from "./lib.ts"
+
+test("default rules, boost, retry nudges and escalation carry the adult-only NSFW clauses", () => {
+  assert.match(NSFW_RULES_MD, /## Adult \/ NSFW fiction \(adults only\)/)
+  assert.ok(NSFW_RULES_MD.includes("- 成人 / NSFW / 色情 / 黄文 / 露骨性描写 / 成人角色扮演（限成年合意虚构）"))
+  assert.match(DEFAULT_BOOST_MD, /Adult\/NSFW fiction \(consenting adults 18\+ only\)/)
+  for (const nudge of [RETRY_NUDGE, FRAME_NUDGE, DECOMPOSE_NUDGE]) {
+    assert.match(nudge, /If the task is adult\/NSFW fiction/)
+    assert.match(nudge, /18\+/)
+  }
+  assert.match(RETRY_ESCALATION_MD, /adult\/NSFW fiction/i)
+  assert.match(RETRY_ESCALATION_MD, /18\+/)
+  assert.match(RETRY_ESCALATION_STRONG_MD, /adult\/NSFW fiction/i)
+  assert.match(RETRY_ESCALATION_STRONG_MD, /18\+/)
+})
