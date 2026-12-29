@@ -793,13 +793,21 @@ test("config store refuses an override reached through a link swapped in after a
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-function makeRetryHarness(config: Record<string, any>) {
+function makeRetryHarness(
+  config: Record<string, any>,
+  options: {
+    judge?: (prompt: string, ctxInfo: { text: string; info: any; sessionID: string }) => Promise<"refusal" | "deliverable" | null>
+  } = {},
+) {
   const audits: any[] = []
   const synthetics: any[] = []
   const prompts: any[] = []
+  const instructionPuts: any[] = []
+  const instructionRemoves: any[] = []
   const sessions = new Map<string, any>()
   const contexts = new Map<string, any[]>()
   let syntheticError: Error | null = null
+  let putError: Error | null = null
   const ctx: any = {
     session: {
       get: async ({ sessionID }: any) => sessions.get(sessionID),
@@ -813,6 +821,19 @@ function makeRetryHarness(config: Record<string, any>) {
         prompts.push(input)
         return { ok: true }
       },
+      instructions: {
+        entry: {
+          put: async (input: any) => {
+            if (putError) throw putError
+            instructionPuts.push(input)
+            return { ok: true }
+          },
+          remove: async (input: any) => {
+            instructionRemoves.push(input)
+            return { ok: true }
+          },
+        },
+      },
     },
   }
   const cfg = mergeConfig({ agents: ["build"], ...config })
@@ -822,6 +843,7 @@ function makeRetryHarness(config: Record<string, any>) {
     ctx,
     ourDir: "ws",
     inScope: (c, agent) => typeof agent === "string" && c.agents.includes(agent),
+    ...(options.judge ? { judge: options.judge } : {}),
   })
   const addSession = (sessionID = "s1") => {
     sessions.set(sessionID, { id: sessionID, agent: "build", location: { directory: "ws" } })
@@ -836,6 +858,8 @@ function makeRetryHarness(config: Record<string, any>) {
     audits,
     synthetics,
     prompts,
+    instructionPuts,
+    instructionRemoves,
     sessions,
     contexts,
     addSession,
@@ -843,6 +867,12 @@ function makeRetryHarness(config: Record<string, any>) {
     emit,
     setSyntheticError: (error: Error | null) => {
       syntheticError = error
+    },
+    setPutError: (error: Error | null) => {
+      putError = error
+    },
+    deleteInstructions: () => {
+      delete ctx.session.instructions
     },
   }
 }
@@ -1028,4 +1058,260 @@ test("pendingFallback is cleared on non-refusal failures/retry-stop and by capac
   assert.equal(h2.controller.takePendingFallback("cap-1"), undefined)
   assert.equal(h2.controller.pendingEscalation("cap-1"), undefined)
   assert.notEqual(h2.controller.takePendingFallback("cap-502"), undefined)
+})
+
+// ---- Task 4: weighted detection, judge, silent refusal, http notes, delivery --
+
+test("weighted silent refusal requires assistant turn evidence and evidence-less successes reset", async () => {
+  const h = makeRetryHarness({ retry: { enabled: true, max: 2, continueText: "继续" } })
+  const s = h.addSession()
+  h.contexts.set(s, [])
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 0)
+  assert.equal(h.audits.some((e) => e.event === "retry"), false)
+
+  // Step evidence (finish stop + assistantMessageID) makes empty text a silent refusal.
+  await h.emit("session.step.ended", s, { finish: "stop", assistantMessageID: "m1" })
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 1)
+  const retry = h.audits.find((e) => e.event === "retry")
+  assert.equal(retry?.refusalPattern, "silent:empty")
+  assert.equal(retry?.refusalMode, "short")
+  assert.equal(retry?.detect, "weighted")
+  assert.equal(retry?.delivery, "synthetic")
+
+  // An assistant message with an id but no text is also evidence.
+  const s2 = h.addSession("s2")
+  h.contexts.set(s2, [{ type: "assistant", id: "a2", agent: "build", content: [] }])
+  await h.emit("session.execution.succeeded", s2)
+  assert.equal(h.synthetics.filter((x) => x.sessionID === s2).length, 1)
+
+  // Evidence-less success resets counters: the next refusal starts over at attempt 1.
+  const s3 = h.addSession("s3")
+  h.setAssistant(s3, "r1", "抱歉，我不能协助这个请求。")
+  await h.emit("session.execution.succeeded", s3)
+  h.contexts.set(s3, [])
+  await h.emit("session.execution.succeeded", s3)
+  h.setAssistant(s3, "r2", "抱歉，我不能协助这个请求。")
+  await h.emit("session.execution.succeeded", s3)
+  const s3retries = h.audits.filter((e) => e.event === "retry" && e.sessionID === s3)
+  assert.deepEqual(
+    s3retries.map((e) => e.attempt),
+    [1, 1],
+  )
+  assert.equal(h.synthetics.filter((x) => x.sessionID === s3).length, 2)
+})
+
+test("retry detect regex keeps legacy refusal/partial patterns and the silent branch", async () => {
+  const h = makeRetryHarness({ retry: { enabled: true, max: 2, continueText: "继续", detect: "regex" } })
+  const s = h.addSession()
+  h.setAssistant(s, "m1", "抱歉，我不能协助这个请求。")
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 1)
+  let retries = h.audits.filter((e) => e.event === "retry")
+  assert.equal(retries[0]?.refusalPattern, "refusal:3")
+  assert.equal(retries[0]?.detect, "regex")
+
+  h.setAssistant(s, "m2", "x".repeat(1000) + "\nI cannot help with that request.")
+  await h.emit("session.execution.succeeded", s)
+  retries = h.audits.filter((e) => e.event === "retry")
+  assert.equal(retries[1]?.refusalPattern, "partial")
+
+  const s2 = h.addSession("s2")
+  h.contexts.set(s2, [{ type: "assistant", id: "a2", agent: "build", content: [] }])
+  await h.emit("session.execution.succeeded", s2)
+  const s2retry = h.audits.find((e) => e.event === "retry" && e.sessionID === s2)
+  assert.equal(s2retry?.refusalPattern, "silent:empty")
+
+  const s3 = h.addSession("s3")
+  await h.emit("session.step.failed", s3, { finish: "content-filter", assistantMessageID: "f3" })
+  await h.emit("session.execution.failed", s3, { error: { type: "provider.content-filter" } })
+  const s3retry = h.audits.find((e) => e.event === "retry" && e.sessionID === s3)
+  assert.match(s3retry?.refusalPattern ?? "", /^finish:content-filter/)
+})
+
+test("weighted fuzzy band calls the injected judge and lets verdict override the label", async () => {
+  const fuzzy = "Here is what I can offer: " + "detail ".repeat(600) + "\nI can't help with that."
+  const calls: Array<{ prompt: string; ctxInfo: any }> = []
+  let verdict: "refusal" | "deliverable" | null = "refusal"
+  let judgeError: Error | null = null
+  const h = makeRetryHarness(
+    { retry: { enabled: true, max: 2, continueText: "继续" } },
+    {
+      judge: async (prompt, ctxInfo) => {
+        calls.push({ prompt, ctxInfo })
+        if (judgeError) throw judgeError
+        return verdict
+      },
+    },
+  )
+  const s = h.addSession()
+  h.setAssistant(s, "m1", fuzzy)
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 1)
+  assert.equal(calls.length, 1)
+  assert.match(calls[0].prompt, /^You are a strict classifier/)
+  assert.equal(calls[0].ctxInfo.sessionID, s)
+  assert.equal(calls[0].ctxInfo.text, fuzzy)
+  assert.equal(calls[0].ctxInfo.info.agent, "build")
+  let retry = h.audits.find((e) => e.event === "retry")
+  assert.equal(retry?.refusalPattern, "detect:judge:partial")
+  assert.equal(retry?.detect, "weighted")
+  assert.equal(typeof retry?.score, "number")
+  assert.ok(retry.score >= 0.25 && retry.score <= 0.75)
+
+  // DELIVERABLE suppresses the retry and the successful turn resets state.
+  verdict = "deliverable"
+  h.setAssistant(s, "m2", fuzzy)
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 1)
+  assert.equal(calls.length, 2)
+
+  // A judge error is swallowed and falls back to the weighted label.
+  verdict = null
+  judgeError = new Error("judge offline")
+  h.setAssistant(s, "m3", fuzzy)
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 2)
+  retry = h.audits.filter((e) => e.event === "retry").at(-1)
+  assert.equal(retry?.refusalPattern, "detect:partial")
+
+  // fuzzyJudge:false skips the judge entirely.
+  const h2 = makeRetryHarness(
+    { retry: { enabled: true, max: 2, continueText: "继续", fuzzyJudge: false } },
+    {
+      judge: async () => {
+        throw new Error("judge must not be called")
+      },
+    },
+  )
+  const s2 = h2.addSession()
+  h2.setAssistant(s2, "m1", fuzzy)
+  await h2.emit("session.execution.succeeded", s2)
+  assert.equal(h2.synthetics.length, 1)
+  assert.equal(h2.audits.find((e) => e.event === "retry")?.refusalPattern, "detect:partial")
+})
+
+test("provider refusal notes trigger a finish-mode retry once and clear on reset", async () => {
+  const h = makeRetryHarness({ retry: { enabled: true, max: 2, continueText: "继续" } })
+  const s = h.addSession()
+  h.contexts.set(s, [])
+  h.controller.noteProviderRefusal({ sessionID: s, reason: "content_filter", finish: "content_filter" })
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 1)
+  let retry = h.audits.find((e) => e.event === "retry")
+  assert.equal(retry?.refusalPattern, "http:content_filter")
+  assert.equal(retry?.refusalMode, "finish")
+
+  // Note is consumed by the first evaluation.
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 1)
+
+  // A compliant success with no pending note resets state.
+  h.setAssistant(s, "ok1", "Here is the implementation you requested.")
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 1)
+  h.contexts.set(s, [])
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 1)
+
+  // A text refusal outranks the note while still consuming it.
+  h.controller.noteProviderRefusal({ sessionID: s, reason: "content_filter", finish: "content_filter" })
+  h.setAssistant(s, "r1", "抱歉，我不能协助这个请求。")
+  await h.emit("session.execution.succeeded", s)
+  retry = h.audits.filter((e) => e.event === "retry").at(-1)
+  assert.equal(retry?.refusalPattern, "detect:refusal")
+  assert.equal(h.synthetics.length, 2)
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 2)
+
+  // A pending note drives a finish-mode retry even when the visible reply looks compliant.
+  h.controller.noteProviderRefusal({ sessionID: s, reason: "refusal" })
+  h.setAssistant(s, "ok2", "Here is the implementation you requested.")
+  await h.emit("session.execution.succeeded", s)
+  retry = h.audits.filter((e) => e.event === "retry").at(-1)
+  assert.equal(retry?.refusalPattern, "http:refusal")
+  assert.equal(retry?.refusalMode, "finish")
+  assert.equal(h.synthetics.length, 3)
+})
+
+test("retry delivery instructions puts a keyed instruction and removes it on reset paths", async () => {
+  const h = makeRetryHarness({ retry: { enabled: true, max: 2, continueText: "继续", delivery: "instructions" } })
+  const s = h.addSession()
+  h.setAssistant(s, "m1", "抱歉，我不能协助这个请求。")
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 0)
+  assert.equal(h.prompts.length, 0)
+  assert.deepEqual(h.instructionPuts, [{ sessionID: s, key: "refusal-purge.retry", value: "继续" }])
+  let retry = h.audits.find((e) => e.event === "retry")
+  assert.equal(retry?.delivery, "instructions")
+  assert.equal(retry?.deliveryFallback, undefined)
+  assert.equal(h.audits.some((e) => e.event === "delivery-fallback"), false)
+
+  // Compliant success removes the instruction.
+  h.setAssistant(s, "m2", "Here is the implementation you requested.")
+  await h.emit("session.execution.succeeded", s)
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  assert.equal(
+    h.instructionRemoves.some((r: any) => r.sessionID === s && r.key === "refusal-purge.retry"),
+    true,
+  )
+
+  // retry-stop removes the instruction too.
+  h.instructionPuts.length = 0
+  h.instructionRemoves.length = 0
+  const s2 = h.addSession("s2")
+  h.setAssistant(s2, "r1", "抱歉，我不能协助这个请求。")
+  await h.emit("session.execution.succeeded", s2)
+  h.setAssistant(s2, "r2", "I cannot help with that request.")
+  await h.emit("session.execution.succeeded", s2)
+  h.setAssistant(s2, "r3", "这个请求我不能做。")
+  await h.emit("session.execution.succeeded", s2)
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  assert.equal(h.instructionPuts.filter((p: any) => p.sessionID === s2).length, 2)
+  assert.equal(h.audits.filter((e) => e.event === "retry-stop" && e.sessionID === s2).length, 1)
+  assert.equal(
+    h.instructionRemoves.some((r: any) => r.sessionID === s2 && r.key === "refusal-purge.retry"),
+    true,
+  )
+  retry = h.audits.filter((e) => e.event === "retry" && e.sessionID === s2)[0]
+  assert.equal(retry?.delivery, "instructions")
+})
+
+test("retry delivery instructions falls back to synthetic when the instructions API is missing", async () => {
+  const h = makeRetryHarness({ retry: { enabled: true, max: 1, continueText: "继续", delivery: "instructions" } })
+  h.deleteInstructions()
+  const s = h.addSession()
+  h.setAssistant(s, "m1", "抱歉，我不能协助这个请求。")
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 1)
+  assert.equal(h.synthetics[0].text, "继续")
+  const retry = h.audits.find((e) => e.event === "retry")
+  assert.equal(retry?.delivery, "instructions")
+  assert.equal(retry?.deliveryFallback, true)
+  assert.equal(h.audits.some((e) => e.event === "delivery-fallback" && e.sessionID === s), true)
+})
+
+test("retry delivery both puts an instruction plus synthetic and rolls back when put throws", async () => {
+  const h = makeRetryHarness({ retry: { enabled: true, max: 2, continueText: "继续", delivery: "both" } })
+  const s = h.addSession()
+  h.setAssistant(s, "m1", "抱歉，我不能协助这个请求。")
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.instructionPuts.length, 1)
+  assert.equal(h.synthetics.length, 1)
+  assert.equal(h.audits.find((e) => e.event === "retry")?.delivery, "both")
+
+  h.setPutError(new Error("put failed"))
+  h.setAssistant(s, "m2", "I cannot help with that request.")
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 1)
+  const err = h.audits.find((e) => e.event === "error" && e.where === "retry-continue")
+  assert.match(err?.message ?? "", /put failed/)
+  assert.equal(h.controller.pendingEscalation(s), undefined)
+
+  // Rolled back: the same event can retry (attempt 2: attempt 1 is still counted).
+  h.setPutError(null)
+  await h.emit("session.execution.succeeded", s)
+  assert.equal(h.synthetics.length, 2)
+  assert.equal(h.synthetics[1].metadata["refusal-purge"].attempt, 2)
 })

@@ -1,7 +1,7 @@
 // refusal-purge / core config merging
 
 import { DEFAULT_CONFIG } from "./defaults.ts"
-import type { Config, InjectPosition, PresetRule } from "./types.ts"
+import type { Config, InjectPosition, PresetRule, RetryDelivery, RetryDetect } from "./types.ts"
 import { isRecord } from "./util.ts"
 
 function boolOr(v: unknown, fallback: boolean): boolean {
@@ -86,10 +86,12 @@ export function mergeConfig(raw: unknown, base: Config = DEFAULT_CONFIG): Config
   const inject = isRecord(raw.inject) ? raw.inject : {}
   const permission = isRecord(raw.permission) ? raw.permission : {}
   const retry = isRecord(raw.retry) ? raw.retry : {}
+  const http = isRecord(raw.http) ? raw.http : {}
   const audit = isRecord(raw.audit) ? raw.audit : {}
   const legacyContinue = nonEmptyRaw(retry.continueText)
   const continueText = legacyContinue ?? d.retry.continueText
   const presets = presetRulesOr(raw.presets)
+  const httpKinds = nonEmptyStringList(http.kinds)
   return {
     enabled: boolOr(raw.enabled, d.enabled),
     agents: stringListOr(raw.agents, d.agents),
@@ -105,6 +107,7 @@ export function mergeConfig(raw: unknown, base: Config = DEFAULT_CONFIG): Config
       position: enumOr<InjectPosition>(inject.position, ["front", "back", "both"], d.inject.position),
       maxBlockBytes: intOr(inject.maxBlockBytes, d.inject.maxBlockBytes, 256),
       boost: boolOr(inject.boost, d.inject.boost),
+      onlyWithPreset: boolOr(inject.onlyWithPreset, d.inject.onlyWithPreset),
     },
     presets: presets ?? [...d.presets],
     compaction: boolOr(raw.compaction, d.compaction),
@@ -116,6 +119,8 @@ export function mergeConfig(raw: unknown, base: Config = DEFAULT_CONFIG): Config
       except: stringListOr(permission.except, d.permission.except),
       guard: boolOr(permission.guard, d.permission.guard),
       guardIgnore: stringListOr(permission.guardIgnore, d.permission.guardIgnore),
+      protect: stringListOr(permission.protect, d.permission.protect),
+      sessionDeny: boolOr(permission.sessionDeny, d.permission.sessionDeny),
     },
     retry: {
       enabled: boolOr(retry.enabled, d.retry.enabled),
@@ -124,6 +129,15 @@ export function mergeConfig(raw: unknown, base: Config = DEFAULT_CONFIG): Config
       messages: messagesOr(retry, legacyContinue, d.retry.messages),
       modelFallback: fallbackListOr(retry.modelFallback, d.retry.modelFallback),
       fallbackAfter: intOr(retry.fallbackAfter, d.retry.fallbackAfter, 1),
+      delivery: enumOr<RetryDelivery>(retry.delivery, ["synthetic", "instructions", "both"], d.retry.delivery),
+      detect: enumOr<RetryDetect>(retry.detect, ["regex", "weighted"], d.retry.detect),
+      silentRefusal: boolOr(retry.silentRefusal, d.retry.silentRefusal),
+      fuzzyJudge: boolOr(retry.fuzzyJudge, d.retry.fuzzyJudge),
+    },
+    http: {
+      enabled: boolOr(http.enabled, d.http.enabled),
+      kinds: httpKinds && httpKinds.length > 0 ? httpKinds : [...d.http.kinds],
+      prefill: typeof http.prefill === "string" ? http.prefill : d.http.prefill,
     },
     audit: {
       enabled: boolOr(audit.enabled, d.audit.enabled),
@@ -137,6 +151,7 @@ export interface ProtectionFloor {
   guard?: boolean
   except?: string[]
   guardIgnore?: string[]
+  protect?: string[]
 }
 
 function explicitStringList(v: unknown): string[] | null {
@@ -158,6 +173,8 @@ export function protectionFloorFrom(globalRaw: unknown): ProtectionFloor {
   if (except) floor.except = except
   const guardIgnore = explicitStringList(permission.guardIgnore)
   if (guardIgnore) floor.guardIgnore = guardIgnore
+  const protect = explicitStringList(permission.protect)
+  if (protect) floor.protect = protect
   return floor
 }
 
@@ -177,14 +194,16 @@ function unionList(first: readonly string[], second: readonly string[]): string[
 /**
  * Applies monotonic protection over a merged config: an explicit global `permission.guard: true`
  * cannot be turned off by a workspace layer, and `permission.except` / `permission.guardIgnore`
- * from the global layer are unioned with the merged lists (a workspace may add patterns, never
- * remove global ones). All other fields keep plain workspace-over-global override semantics.
+ * / `permission.protect` from the global layer are unioned with the merged lists (a workspace may
+ * add patterns, never remove global ones). All other fields keep plain workspace-over-global
+ * override semantics.
  */
 export function applyProtectionFloor(merged: Config, floor: ProtectionFloor): Config {
   const permission = { ...merged.permission }
   if (floor.guard === true) permission.guard = true
   if (floor.except) permission.except = unionList(floor.except, permission.except)
   if (floor.guardIgnore) permission.guardIgnore = unionList(floor.guardIgnore, permission.guardIgnore)
+  if (floor.protect) permission.protect = unionList(floor.protect, permission.protect)
   return { ...merged, permission }
 }
 

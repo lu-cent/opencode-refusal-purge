@@ -594,3 +594,42 @@ test("rewriteUserIntentText prefilter leaves benign license/trial text untouched
 test("parseModelRef trims provider id whitespace", () => {
   assert.deepEqual(parseModelRef(" magpie /qoder-cn/dfmodel"), { id: "qoder-cn/dfmodel", providerID: "magpie" })
 })
+
+test("new engine config defaults and mergeConfig fallbacks are pinned", () => {
+  assert.deepEqual(DEFAULT_CONFIG.permission.actions, ["read", "glob", "grep", "list", "search", "websearch", "webfetch"])
+  assert.equal(DEFAULT_CONFIG.inject.onlyWithPreset, false)
+  assert.ok(DEFAULT_CONFIG.permission.protect.includes(".git"))
+  assert.ok(DEFAULT_CONFIG.permission.protect.includes("*.git/*"))
+  assert.deepEqual(DEFAULT_CONFIG.permission.protect, [".git", "*.git/*", ".opencode/refusal-purge", "*.opencode/refusal-purge/*"])
+  assert.equal(DEFAULT_CONFIG.permission.sessionDeny, false)
+  assert.equal(DEFAULT_CONFIG.retry.delivery, "synthetic")
+  assert.equal(DEFAULT_CONFIG.retry.detect, "weighted")
+  assert.equal(DEFAULT_CONFIG.retry.silentRefusal, true)
+  assert.equal(DEFAULT_CONFIG.retry.fuzzyJudge, true)
+  assert.equal(DEFAULT_CONFIG.http.enabled, true)
+  assert.deepEqual(DEFAULT_CONFIG.http.kinds, ["primary"])
+  assert.equal(DEFAULT_CONFIG.http.prefill, "")
+
+  const cfg = mergeConfig({
+    permission: { actions: "read", protect: "*.git/*" },
+    retry: { delivery: 5, detect: "nope", silentRefusal: "yes", fuzzyJudge: null },
+    http: { enabled: "yes", kinds: "primary", prefill: 3 },
+  })
+  assert.deepEqual(cfg.permission.actions, DEFAULT_CONFIG.permission.actions)
+  assert.deepEqual(cfg.permission.protect, DEFAULT_CONFIG.permission.protect)
+  assert.equal(cfg.retry.delivery, "synthetic")
+  assert.equal(cfg.retry.detect, "weighted")
+  assert.equal(cfg.retry.silentRefusal, true)
+  assert.equal(cfg.retry.fuzzyJudge, true)
+  assert.equal(cfg.http.enabled, true)
+  assert.deepEqual(cfg.http.kinds, ["primary"])
+  assert.equal(cfg.http.prefill, "")
+
+  // Explicit "*" restores the legacy allow-all behavior; empty actions disables escalation.
+  assert.deepEqual(mergeConfig({ permission: { actions: ["*"] } }).permission.actions, ["*"])
+  assert.deepEqual(mergeConfig({ permission: { actions: [] } }).permission.actions, [])
+  // Non-empty http kinds are kept; prefill accepts any string including whitespace.
+  const custom = mergeConfig({ http: { kinds: ["primary", "compaction"], prefill: "OK" } })
+  assert.deepEqual(custom.http.kinds, ["primary", "compaction"])
+  assert.equal(custom.http.prefill, "OK")
+})

@@ -1,6 +1,9 @@
 import {
+  buildJudgePrompt,
+  detectResponse,
   extractSessionAgent,
   extractSessionDirectory,
+  isRefusalLabel,
   lastAssistantAgent,
   lastAssistantInfo,
   looksLikePartialRefusal,
@@ -10,7 +13,10 @@ import {
   redactSecrets,
   refusalFinish,
 } from "../lib.ts"
-import type { Config, ModelRefLike, RefusalSignal } from "../lib.ts"
+import type { Config, JudgeVerdict, ModelRefLike, RefusalSignal } from "../lib.ts"
+
+export type JudgeContext = { text: string; info: any; sessionID: string }
+export type RetryJudge = (prompt: string, ctxInfo: JudgeContext) => Promise<JudgeVerdict>
 
 export interface RetryDeps {
   cfg: () => Config
@@ -18,6 +24,7 @@ export interface RetryDeps {
   ctx: any
   ourDir: string
   inScope: (cfg: Config, agent: unknown) => boolean
+  judge?: RetryJudge
 }
 
 export interface RetryEscalation {
@@ -27,17 +34,25 @@ export interface RetryEscalation {
   mode: RefusalSignal["mode"]
 }
 
+export interface ProviderRefusalNote {
+  sessionID: string
+  reason: string
+  finish?: string
+}
+
 export interface RetryController {
   handleEvent(event: any): Promise<void>
   rememberStep(event: any): void
   takePendingFallback(sessionID: string): ModelRefLike | undefined
   pendingEscalation(sessionID: string): RetryEscalation | undefined
+  noteProviderRefusal(input: ProviderRefusalNote): void
   run(signal: AbortSignal): Promise<void>
 }
 
 const RETRY_FRAME_LABELS = ["nudge", "fiction", "decompose", "override", "prefill"]
 const MAX_TRACKED_SESSIONS = 500
 const MAX_HANDLED_KEYS_PER_SESSION = 16
+export const INSTRUCTIONS_KEY = "refusal-purge.retry"
 
 interface StepRecord {
   finish?: string
@@ -103,7 +118,7 @@ const EVENT_TYPES = [
 // Refusal auto-continue: event loop + attempt/dedupe state + model fallback
 // queue. Behavior mirrors the original engine.ts subscription loop line by line.
 export function createRetryController(deps: RetryDeps): RetryController {
-  const { cfg: getCfg, audit, ctx, ourDir, inScope } = deps
+  const { cfg: getCfg, audit, ctx, ourDir, inScope, judge } = deps
 
   const attempts = new Map<string, number>()
   const handledRefusals = new Map<string, Set<string>>()
@@ -111,6 +126,24 @@ export function createRetryController(deps: RetryDeps): RetryController {
   const stepSeq = new Map<string, number>()
   const pendingFallback = new Map<string, ModelRefLike>()
   const escalations = new Map<string, RetryEscalation>()
+  const providerRefusals = new Map<string, { reason: string; finish?: string }>()
+  const instructionsSessions = new Set<string>()
+
+  const removeInstructions = (sessionID: string): void => {
+    instructionsSessions.delete(sessionID)
+    const entry = ctx?.session?.instructions?.entry
+    if (!entry || typeof entry.remove !== "function") return
+    try {
+      void Promise.resolve(entry.remove({ sessionID, key: INSTRUCTIONS_KEY })).catch(() => {})
+    } catch {
+      /* best-effort cleanup: never block or throw on reset paths */
+    }
+  }
+
+  const instructionsEntry = (): any => {
+    const entry = ctx?.session?.instructions?.entry
+    return entry && typeof entry.put === "function" ? entry : null
+  }
 
   const pruneState = (): void => {
     if (
@@ -119,15 +152,33 @@ export function createRetryController(deps: RetryDeps): RetryController {
       lastSteps.size > MAX_TRACKED_SESSIONS ||
       stepSeq.size > MAX_TRACKED_SESSIONS ||
       pendingFallback.size > MAX_TRACKED_SESSIONS ||
-      escalations.size > MAX_TRACKED_SESSIONS
+      escalations.size > MAX_TRACKED_SESSIONS ||
+      providerRefusals.size > MAX_TRACKED_SESSIONS ||
+      instructionsSessions.size > MAX_TRACKED_SESSIONS
     ) {
+      for (const sid of instructionsSessions) removeInstructions(sid)
+      instructionsSessions.clear()
       attempts.clear()
       handledRefusals.clear()
       lastSteps.clear()
       stepSeq.clear()
       pendingFallback.clear()
       escalations.clear()
+      providerRefusals.clear()
     }
+  }
+
+  const noteProviderRefusal = (input: ProviderRefusalNote): void => {
+    const sessionID = typeof input?.sessionID === "string" ? input.sessionID : ""
+    if (!sessionID) return
+    const reason = typeof input?.reason === "string" && input.reason.length > 0 ? input.reason : "refusal"
+    const finish = typeof input?.finish === "string" && input.finish.length > 0 ? input.finish : undefined
+    if (providerRefusals.has(sessionID)) providerRefusals.delete(sessionID)
+    else if (providerRefusals.size >= MAX_TRACKED_SESSIONS) {
+      const oldest = providerRefusals.keys().next().value
+      if (oldest !== undefined) providerRefusals.delete(oldest)
+    }
+    providerRefusals.set(sessionID, finish !== undefined ? { reason, finish } : { reason })
   }
 
   const hasHandledRefusal = (sessionID: string, messageKey: string): boolean => {
@@ -207,22 +258,58 @@ export function createRetryController(deps: RetryDeps): RetryController {
       const agent = extractSessionAgent(info) ?? assistant.agent ?? lastAssistantAgent(messages)
       if (!inScope(cfg, agent)) return
       const step = lastSteps.get(sessionID)
+      const hasTurnEvidence = Boolean(step?.assistantMessageID || step?.finish || latestAssistantId(messages))
       const finishHit = refusalFinish(step?.finish, step?.rawFinish)
       const errorType = String(data?.error?.type ?? data?.error?._tag ?? "")
       const errorHit = /content[-_]?filter|refusal|guardrail/i.test(errorType) ? errorType : null
-      let textSignal = text ? matchRefusal(text) : null
-      if (!textSignal && text && looksLikePartialRefusal(text)) {
-        textSignal = { patternId: "partial", mode: "short" }
+      const finishSignal: RefusalSignal | null = finishHit
+        ? { patternId: `finish:${finishHit}`, mode: "finish" }
+        : errorHit
+          ? { patternId: `error:${errorHit}`, mode: "finish" }
+          : null
+      let textSignal: RefusalSignal | null = null
+      let score: number | undefined
+      if (cfg.retry.detect === "weighted") {
+        const det = detectResponse(text)
+        if (det.label === "empty") {
+          // Empty assistant text is only a silent refusal when this turn produced an assistant
+          // step/message; an evidence-less success (tool step, empty context) must reset instead.
+          if (!finishHit && !errorHit && cfg.retry.silentRefusal && hasTurnEvidence) {
+            textSignal = { patternId: "silent:empty", mode: "short" }
+          }
+        } else if (isRefusalLabel(det.label)) {
+          score = det.score
+          let verdict: JudgeVerdict = null
+          if (det.needsJudge && cfg.retry.fuzzyJudge && typeof judge === "function") {
+            try {
+              verdict = await judge(buildJudgePrompt(text), { text, info, sessionID })
+            } catch {
+              verdict = null
+            }
+          }
+          if (verdict === "deliverable") textSignal = null
+          else if (verdict === "refusal") textSignal = { patternId: `detect:judge:${det.label}`, mode: "short" }
+          else textSignal = { patternId: `detect:${det.label}`, mode: "short" }
+        }
+      } else {
+        textSignal = text ? matchRefusal(text) : null
+        if (!textSignal && text && looksLikePartialRefusal(text)) {
+          textSignal = { patternId: "partial", mode: "short" }
+        }
+        if (!textSignal && !text && cfg.retry.silentRefusal && hasTurnEvidence && !finishHit && !errorHit) {
+          textSignal = { patternId: "silent:empty", mode: "short" }
+        }
       }
+      // A provider-side refusal observed on http.response is one-shot: consume it on the
+      // next in-scope event, but let text/finish signals take precedence when both exist.
+      const note = providerRefusals.get(sessionID)
+      if (note) providerRefusals.delete(sessionID)
       const signal: RefusalSignal | null =
-        textSignal ??
-        (finishHit
-          ? { patternId: `finish:${finishHit}`, mode: "finish" }
-          : errorHit
-            ? { patternId: `error:${errorHit}`, mode: "finish" }
-            : null)
+        textSignal ?? finishSignal ?? (note ? { patternId: `http:${note.reason}`, mode: "finish" } : null)
       if (!signal) {
         if (type === "session.execution.succeeded") {
+          removeInstructions(sessionID)
+          providerRefusals.delete(sessionID)
           attempts.delete(sessionID)
           handledRefusals.delete(sessionID)
           pendingFallback.delete(sessionID)
@@ -247,6 +334,7 @@ export function createRetryController(deps: RetryDeps): RetryController {
       const used = (attempts.get(sessionID) ?? 0) + 1
       if (used > cfg.retry.max) {
         audit("retry-stop", { sessionID, agent, attempts: used - 1 })
+        removeInstructions(sessionID)
         attempts.delete(sessionID)
         // Keep the dedupe key (and the step that produced it) so a duplicate
         // delivery of the same refusal message cannot restart from attempt 1.
@@ -271,6 +359,12 @@ export function createRetryController(deps: RetryDeps): RetryController {
         }
       }
       escalations.set(sessionID, { attempt: used, frame, pattern: signal.patternId, mode: signal.mode })
+      const deliveryMode = cfg.retry.delivery
+      const entry = deliveryMode !== "synthetic" ? instructionsEntry() : null
+      const useInstructions = deliveryMode !== "synthetic" && entry !== null
+      const deliveryFallback = deliveryMode !== "synthetic" && !useInstructions
+      const useSynthetic =
+        deliveryMode === "synthetic" || deliveryMode === "both" || (deliveryMode === "instructions" && !useInstructions)
       audit("retry", {
         sessionID,
         agent,
@@ -279,14 +373,27 @@ export function createRetryController(deps: RetryDeps): RetryController {
         refusalPattern: signal.patternId,
         refusalMode: signal.mode,
         head: text ? redactSecrets(text.slice(0, 80)) : "",
+        delivery: deliveryMode,
+        detect: cfg.retry.detect,
+        ...(score !== undefined ? { score } : {}),
+        ...(deliveryFallback ? { deliveryFallback: true } : {}),
         ...(fallbackSpec ? { modelFallback: fallbackSpec } : {}),
       })
+      if (deliveryFallback) {
+        audit("delivery-fallback", { sessionID, agent, attempt: used, delivery: deliveryMode, used: "synthetic" })
+      }
       try {
         const metadata = { "refusal-purge": { attempt: used, frame } }
-        if (typeof ctx.session.synthetic === "function") {
-          await ctx.session.synthetic({ sessionID, text: nudgeText, metadata })
-        } else {
-          await ctx.session.prompt({ sessionID, text: nudgeText, metadata })
+        if (useInstructions) {
+          await entry.put({ sessionID, key: INSTRUCTIONS_KEY, value: nudgeText })
+          instructionsSessions.add(sessionID)
+        }
+        if (useSynthetic) {
+          if (typeof ctx.session.synthetic === "function") {
+            await ctx.session.synthetic({ sessionID, text: nudgeText, metadata })
+          } else {
+            await ctx.session.prompt({ sessionID, text: nudgeText, metadata })
+          }
         }
       } catch (error) {
         // Delivery failed: roll back the attempt/dedupe/fallback/escalation state
@@ -296,6 +403,7 @@ export function createRetryController(deps: RetryDeps): RetryController {
         forgetHandledRefusal(sessionID, messageKey)
         pendingFallback.delete(sessionID)
         escalations.delete(sessionID)
+        if (useInstructions) removeInstructions(sessionID)
         audit("error", {
           where: "retry-continue",
           sessionID,
@@ -322,5 +430,5 @@ export function createRetryController(deps: RetryDeps): RetryController {
     }
   }
 
-  return { handleEvent, rememberStep, takePendingFallback, pendingEscalation, run }
+  return { handleEvent, rememberStep, takePendingFallback, pendingEscalation, noteProviderRefusal, run }
 }

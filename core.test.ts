@@ -72,6 +72,8 @@ const RUNTIME_EXPORTS = [
   "buildJudgePrompt",
   "parseJudgeAnswer",
   "summarizeDetections",
+  "inspectProviderResponseText",
+  "injectPrefillIntoBody",
 ]
 
 test("lib.ts re-exports every public runtime symbol", () => {
@@ -802,4 +804,84 @@ test("block builders strip cross-family markers and keep compaction header when 
   const comp = lib.buildCompactionBlock(big, 512)
   assert.ok(Buffer.byteLength(comp, "utf8") <= 512)
   assert.ok(comp.startsWith("摘要后仍适用于本会话的约定：\n"))
+})
+
+test("mergeConfig accepts new engine config fields and falls back on wrong types", () => {
+  const D = lib.DEFAULT_CONFIG
+  const defaults = lib.mergeConfig({})
+  assert.equal(defaults.inject.onlyWithPreset, false)
+  assert.deepEqual(defaults.permission.protect, [".git", "*.git/*", ".opencode/refusal-purge", "*.opencode/refusal-purge/*"])
+  assert.equal(defaults.permission.sessionDeny, false)
+  assert.equal(defaults.retry.delivery, "synthetic")
+  assert.equal(defaults.retry.detect, "weighted")
+  assert.equal(defaults.retry.silentRefusal, true)
+  assert.equal(defaults.retry.fuzzyJudge, true)
+  assert.equal(defaults.http.enabled, true)
+  assert.deepEqual(defaults.http.kinds, ["primary"])
+  assert.equal(defaults.http.prefill, "")
+
+  const configured = lib.mergeConfig({
+    inject: { onlyWithPreset: true },
+    permission: { protect: [], sessionDeny: true },
+    retry: { delivery: "both", detect: "regex", silentRefusal: false, fuzzyJudge: false },
+    http: { enabled: false, kinds: ["primary", " ", "compaction", 7], prefill: " OK" },
+  })
+  assert.equal(configured.inject.onlyWithPreset, true)
+  assert.deepEqual(configured.permission.protect, [])
+  assert.equal(configured.permission.sessionDeny, true)
+  assert.equal(configured.retry.delivery, "both")
+  assert.equal(configured.retry.detect, "regex")
+  assert.equal(configured.retry.silentRefusal, false)
+  assert.equal(configured.retry.fuzzyJudge, false)
+  assert.equal(configured.http.enabled, false)
+  assert.deepEqual(configured.http.kinds, ["primary", "compaction"])
+  assert.equal(configured.http.prefill, " OK")
+
+  const invalid = lib.mergeConfig({
+    inject: { onlyWithPreset: "yes" },
+    permission: { protect: "*.git/*", sessionDeny: "true" },
+    retry: { delivery: "websocket", detect: "ml", silentRefusal: 1, fuzzyJudge: 0 },
+    http: { enabled: "no", kinds: [], prefill: 42 },
+  })
+  assert.equal(invalid.inject.onlyWithPreset, D.inject.onlyWithPreset)
+  assert.deepEqual(invalid.permission.protect, D.permission.protect)
+  assert.equal(invalid.permission.sessionDeny, D.permission.sessionDeny)
+  assert.equal(invalid.retry.delivery, D.retry.delivery)
+  assert.equal(invalid.retry.detect, D.retry.detect)
+  assert.equal(invalid.retry.silentRefusal, D.retry.silentRefusal)
+  assert.equal(invalid.retry.fuzzyJudge, D.retry.fuzzyJudge)
+  assert.equal(invalid.http.enabled, D.http.enabled)
+  assert.deepEqual(invalid.http.kinds, D.http.kinds)
+  assert.equal(invalid.http.prefill, D.http.prefill)
+
+  assert.deepEqual(lib.mergeConfig({ http: { kinds: "primary" } }).http.kinds, ["primary"])
+  assert.deepEqual(lib.mergeConfig({ http: { kinds: ["  ", 5] } }).http.kinds, ["primary"])
+  assert.equal(lib.mergeConfig({ retry: { delivery: "instructions" } }, defaults).retry.delivery, "instructions")
+  assert.equal(lib.mergeConfig({ retry: { detect: "regex" } }, defaults).retry.detect, "regex")
+})
+
+test("protectionFloorFrom/applyProtectionFloor carry permission.protect monotonically", () => {
+  const floor = lib.protectionFloorFrom({ permission: { protect: [".git", "secret/*"] } })
+  assert.deepEqual(floor.protect, [".git", "secret/*"])
+  const merged = lib.mergeConfigLayers(
+    { permission: { protect: [".git", "secret/*"] } },
+    { permission: { protect: ["workspace-only/*"] } },
+  )
+  assert.deepEqual(merged.permission.protect, [".git", "secret/*", "workspace-only/*"])
+  const removed = lib.mergeConfigLayers({ permission: { protect: [".git"] } }, { permission: { protect: [] } })
+  assert.deepEqual(removed.permission.protect, [".git"])
+  const clearedWorkspace = lib.mergeConfigLayers({ permission: { protect: [".git"] } }, { inject: { boost: false } })
+  assert.deepEqual(clearedWorkspace.permission.protect, [".git"])
+  // absent global protect is not a floor: workspace may clear defaults
+  assert.equal(lib.protectionFloorFrom({ permission: {} }).protect, undefined)
+  assert.equal(lib.protectionFloorFrom(undefined).protect, undefined)
+  assert.deepEqual(lib.mergeConfigLayers({ permission: {} }, { permission: { protect: [] } }).permission.protect, [])
+  // explicit empty global protect does not remove workspace patterns
+  assert.deepEqual(
+    lib.mergeConfigLayers({ permission: { protect: [] } }, { permission: { protect: ["x/*"] } }).permission.protect,
+    ["x/*"],
+  )
+  // direct applyProtectionFloor honours a merged floor
+  const applied = lib.applyProtectionFloor(lib.mergeConfig({ permission: { protect: ["ws/*"] } }), { protect: ["global/*"] })
+  assert.deepEqual(applied.permission.protect, ["global/*", "ws/*"])
 })
