@@ -28,15 +28,10 @@ jobs:
         with:
           node-version: "24"
       - run: npm install -g npm@latest
-      - name: Report runner versions and OIDC token availability
-        run: |
-          node --version
-          npm --version
-          if [ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" ] && [ -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" ]; then echo "OIDC token request env: present"; else echo "OIDC token request env: MISSING"; fi
       - run: npm ci --no-audit --no-fund
       - name: Verify tag matches package.json version
         run: |
           node -e 'const fs=require("node:fs");const pkg=JSON.parse(fs.readFileSync("package.json","utf8"));const tag=process.env.GITHUB_REF_NAME;if(tag!=="v"+pkg.version){console.error("Tag "+tag+" does not match package.json version v"+pkg.version);process.exit(1)}console.log("Tag "+tag+" matches package.json")'
       - run: npm run typecheck
       - run: npm test
-      - run: npm publish --provenance --access public --registry=https://registry.npmjs.org --loglevel verbose
+      - run: npm publish --provenance --access public --registry=https://registry.npmjs.org
