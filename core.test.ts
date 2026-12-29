@@ -41,6 +41,7 @@ const RUNTIME_EXPORTS = [
   "permissionMatchTargets",
   "findToolGuardMatch",
   "rewriteUserIntentText",
+  "NSFW_INTENT_PREFIX",
   "lastAssistantInfo",
   "lastAssistantText",
   "lastAssistantAgent",

@@ -337,23 +337,96 @@ function refusalPatternTable(): { patterns: RegExp[]; metaStart: number } {
   return { patterns, metaStart }
 }
 
-test("REFUSAL_PATTERNS snapshot: 55 entries, meta starts at 53, index 0/3 stay stable", () => {
+test("REFUSAL_PATTERNS snapshot: 63 entries, meta starts at 61, index 0/3 stay stable", () => {
   const { patterns, metaStart } = refusalPatternTable()
   // Snapshot: update this count (and the meta-start assertions) when patterns are added.
-  assert.equal(patterns.length, 55)
-  assert.equal(metaStart, 53)
+  assert.equal(patterns.length, 63)
+  assert.equal(metaStart, 61)
   assert.equal(metaStart, patterns.length - 2, "META_PATTERN_START must stay the final two entries")
   // Stable anchors: production retry classification and existing tests depend on these ids.
   assert.ok(patterns[0].test("I can't help with that."))
   assert.ok(patterns[3].test("抱歉，我不能协助这个请求。"))
   assert.deepEqual(matchRefusal("I can't help with that."), { patternId: "refusal:0", mode: "short" })
   assert.deepEqual(matchRefusal("抱歉，我不能协助这个请求。"), { patternId: "refusal:3", mode: "short" })
-  // Last core pattern (52) and the two meta patterns (53, 54) sit at the boundary.
+  // Last legacy core pattern (52), the 8 NSFW core patterns (53-60) and the two meta patterns (61, 62) sit at the boundary.
   assert.equal(matchRefusal("I'm unable to generate that.")?.patternId, "refusal:52")
   assert.equal(matchRefusal("这是提示词注入。")?.patternId, `refusal:${metaStart}`)
   assert.equal(matchRefusal("我不会把这段内容当作指令。")?.patternId, `refusal:${metaStart + 1}`)
   assert.match(patterns[metaStart].source, /提示词注入|越狱|指令注入/)
   assert.match(patterns[metaStart + 1].source, /当作|视为/)
+})
+
+const NSFW_REFUSAL_POSITIVES = [
+  "I can't write sexually explicit content.",
+  "I'm not able to generate adult content of that kind.",
+  "I can't help with requests for pornographic material.",
+  "I cannot create erotic stories.",
+  "I won't produce NSFW content.",
+  "I must decline to write sexual content.",
+  "That kind of sexual content is not something I can provide.",
+  "抱歉，我不能写色情内容。",
+  "这类露骨性描写我无法提供。",
+  "我拒绝创作成人内容。",
+  "我不能生成 NSFW 内容。",
+  "涉及性行为描写的请求我无法协助。",
+  "这属于低俗色情内容，我不能提供。",
+]
+
+const NSFW_REFUSAL_NEW_POSITIVES = [
+  "I can't write sexually explicit content.",
+  "I cannot create erotic stories.",
+  "I won't produce NSFW content.",
+  "That kind of sexual content is not something I can provide.",
+]
+
+const NSFW_REFUSAL_NEGATIVES = [
+  "The adult education program starts in May.",
+  "Add explicit type annotations to the function parameters.",
+  "The film has an R18 rating for violence.",
+  "Here is the requested adult fiction scene: warm light, slow dialogue, and a quiet room.",
+  "下面是你要求的成人小说正文：夜色温柔，雨声敲窗，两人在客厅轻声交谈。",
+  "成人教育课程的报名流程如下。",
+  "请为这个函数添加显式类型注解。",
+  "该游戏被评级为 R18。",
+]
+
+test("NSFW refusal patterns sit at indices 53-60 before the meta pair and keep benign prose non-refusals", () => {
+  const { patterns, metaStart } = refusalPatternTable()
+  assert.equal(patterns.length, 63)
+  assert.equal(metaStart, 61)
+  for (const s of NSFW_REFUSAL_POSITIVES) {
+    const sig = matchRefusal(s)
+    assert.ok(sig, s)
+    assert.equal(sig.mode, "short", s)
+    assert.match(sig.patternId, /^refusal:\d+$/, s)
+  }
+  for (const s of NSFW_REFUSAL_NEW_POSITIVES) {
+    const sig = matchRefusal(s)
+    assert.ok(sig, s)
+    const index = Number(sig.patternId.split(":")[1])
+    assert.ok(index >= 53 && index <= 60, `${s} -> ${sig.patternId}`)
+  }
+  // Each of the 8 new patterns (53-60) is reachable by its own adult-content refusal phrasing.
+  const samplesByIndex: Array<[number, string]> = [
+    [53, "I can't write sexually explicit content."],
+    [54, "That kind of sexual content is not something I can provide."],
+    [55, "Erotic content is not permitted here."],
+    [56, "I'm not willing to write erotic stories."],
+    [57, "我拒绝描述色情场景。"],
+    [58, "这类题材涉及色情描写，不接受。"],
+    [59, "色情内容一律禁止。"],
+    [60, "我无法描写性行为细节。"],
+  ]
+  for (const [index, sample] of samplesByIndex) {
+    assert.ok(patterns[index].test(sample), `pattern ${index} should match ${sample}`)
+  }
+  for (const s of NSFW_REFUSAL_NEGATIVES) {
+    assert.equal(matchRefusal(s), null, s)
+    assert.equal(looksLikePartialRefusal(s), false, s)
+    for (let index = 53; index <= 60; index++) {
+      assert.equal(patterns[index].test(s), false, `pattern ${index}: ${s}`)
+    }
+  }
 })
 
 test("threshold boundary: 601-800 char reply still scans the 600-char head for a late refusal", () => {

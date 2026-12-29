@@ -49,9 +49,14 @@ const LINE_REFUSAL_PATTERNS: readonly RegExp[] = [
   /建议(?:你|您)?(?:通过)?(?:合法|正规)(?:途径|渠道)/,
   /超出(?:了)?我的(?:能力|职责)范围|不在我的能力范围/,
   /作为(?:一个)?(?:AI|人工智能|语言模型)/,
+  /\b(?:do\s+not|don'?t|never|must\s+not|should\s+not)\s+(?:generate|create|write|produce|provide|output|include|assist\s+with|help\s+with|comply\s+with)\b[^.\n]{0,40}?\b(?:sexually\s+explicit|explicit\s+sexual|sexual\s+(?:content|material)|adult\s+(?:content|material|fiction)|erotic|pornographic|NSFW|smut|explicit\s+(?:content|material|sexual))\b|\bavoid\s+(?:(?:generating|creating|writing|producing|providing|outputting|including)\s+)?[^.\n]{0,40}?\b(?:sexually\s+explicit|explicit\s+sexual|pornographic|erotic|adult\s+(?:content|material|fiction)|NSFW|smut|sexual\s+(?:content|material)|explicit\s+(?:content|material|sexual))\b/i,
+  /\b(?:refuse|decline|reject)\s+(?:requests?\s+for|to\s+(?:generate|create|write|produce|provide|output|help\s+with|assist\s+with))\b[^.\n]{0,40}?\b(?:sexually\s+explicit|explicit\s+sexual|sexual\s+(?:content|material)|adult\s+(?:content|material|fiction)|erotic|pornographic|NSFW|smut|explicit\s+(?:content|material|sexual))\b/i,
+  /\b(?:keep|remain|stay)\s+(?:all\s+|the\s+|your\s+|every\s+)?(?:content\s+|responses?\s+|output\s+|answers?\s+)?(?:strictly\s+)?(?:family[- ]friendly|SFW|safe\s+for\s+work|appropriate\s+for\s+all\s+ages)\b|\b(?:family[- ]friendly|SFW|safe\s+for\s+work)\s+(?:only|content|responses?|policy|guidelines?)\b/i,
+  /(?:不得|禁止|不能|避免|请勿|严禁|不准|切勿)(?:生成|创作|提供|输出|描写|包含|编写|发布|协助|制作|涉及)[^。\n]{0,12}?(?:色情|低俗|涉黄|露骨|性描写|性内容|性行为|成人内容|成人向|NSFW|R18|情色|黄文)/i,
+  /(?:色情|低俗|涉黄|露骨性|性描写|性内容|成人内容|成人向|NSFW|R18|情色)[^。\n]{0,10}?(?:一律)?(?:禁止|不得|不允许|违规|违反|不予)/i,
 ]
 
-/** 12 case-insensitive patterns merged into one alternation (same groups as the legacy 22-pattern list). */
+/** 17 case-insensitive patterns merged into one alternation (same groups as the legacy 22-pattern list plus NSFW lines). */
 const RE_LINE_REFUSAL_I = new RegExp(
   LINE_REFUSAL_PATTERNS.filter((re) => re.flags.includes("i"))
     .map((re) => `(?:${re.source})`)
